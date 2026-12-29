@@ -8,7 +8,7 @@ import {
 } from "../analyzer";
 import { DEFAULT_MODEL_CONFIG } from "../aiModels";
 
-const WITH_FALLBACK = { ...DEFAULT_MODEL_CONFIG, identifyFallback: "gpt-6.1-terra" };
+const WITH_FALLBACK = { ...DEFAULT_MODEL_CONFIG, identify: "gpt-6-luna", identifyFallback: "gpt-6.1-terra" };
 
 function createMockClient() {
   return {
@@ -148,14 +148,14 @@ describe("OpenAIAnalyzer.identify", () => {
     });
   });
 
-  it("keeps a low-confidence Luna answer when no fallback is configured (the default)", async () => {
+  it("keeps a low-confidence answer when no fallback is configured (the default)", async () => {
     cheapClient.chat.completions.create.mockResolvedValue(
       makeAIResponse({ name: "Old jar", confidence: 0.1 })
     );
 
     const result = await analyzer.identify([imageBuffer]);
 
-    expect(result).toMatchObject({ name: "Old jar", confidence: 0.1, model: "gpt-6-luna" });
+    expect(result).toMatchObject({ name: "Old jar", confidence: 0.1, model: "gpt-6.1-terra" });
     expect(premiumClient.chat.completions.create).not.toHaveBeenCalled();
   });
 

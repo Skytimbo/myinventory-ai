@@ -15,7 +15,7 @@ type ChatParams = OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming
  * `max_completion_tokens` (which also covers reasoning tokens), and
  * `temperature` is only accepted when reasoning effort is "none".
  * "gpt-4o": retired by OpenAI on 2027-01-14. Kept only as the baseline for the
- * comparison in docs/AI-MODEL-COMPARISON-PLAN.md; remove after that date.
+ * comparison in docs/AI-MODEL-COMPARISON.md; remove after that date.
  */
 const SUPPORTED_MODELS: Record<string, "gpt-6" | "gpt-4o"> = {
   "gpt-6-luna": "gpt-6",
@@ -28,8 +28,6 @@ const SUPPORTED_MODELS: Record<string, "gpt-6" | "gpt-4o"> = {
 const REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh"] as const;
 export type AIReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
-export const DEFAULT_MODEL = "gpt-6-luna";
-
 export interface AIModelConfig {
   /** First (and by default only) model for identification */
   identify: string;
@@ -40,9 +38,10 @@ export interface AIModelConfig {
   reasoningEffort: AIReasoningEffort;
 }
 
+/** Chosen from the comparison in docs/AI-MODEL-COMPARISON.md */
 export const DEFAULT_MODEL_CONFIG: AIModelConfig = {
-  identify: DEFAULT_MODEL,
-  valuation: DEFAULT_MODEL,
+  identify: "gpt-6.1-terra",
+  valuation: "gpt-6-luna",
   identifyFallback: null,
   reasoningEffort: "none",
 };

@@ -78,6 +78,10 @@ At this checkpoint `myinventory_dev` holds a restored copy of synthetic data (11
 - **Why it was hard to see:** the app showed only a generic failure, and `GET /api/health/openai/live` still passed because it only lists models. Branch `feat/gpt-6-luna` (unreleased) shows and logs the specific cause.
 - **Still to do:** the credit can run out again. Consider auto-recharge or a low-balance alert in OpenAI billing.
 
+## Pending release: GPT-6 models
+
+Branch `feat/gpt-6-luna` (local only) replaces GPT-4o, which OpenAI retires on 2027-01-14, with GPT-6.1 Terra for identification and GPT-6 Luna for valuation. Results: [AI-MODEL-COMPARISON.md](AI-MODEL-COMPARISON.md). Procedure awaiting review: [RELEASE-GPT-6.md](RELEASE-GPT-6.md).
+
 ## Outstanding verification
 
 1. **Real-browser usability.** Not yet done by a person: batch capture with real phone photos (HEIC/large JPEGs, 25+ files), the Unsorted tray, edit, confirm, and Use on a phone-width screen and on desktop. Check that labels and the confirm button read clearly and that nothing feels like a verification chore.

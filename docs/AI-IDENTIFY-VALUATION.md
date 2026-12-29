@@ -26,7 +26,7 @@ The model returns a name, description, category, tags, a 0–1 confidence, uncer
 
 - The prompt forbids prices, and the server only reads known identification fields. Sentences that state a price are also stripped from the description and notes.
 - Confidence maps to uncertainty: `low` (≥ 0.75), `medium` (≥ 0.45), `high`.
-- `gpt-6-luna` runs by default. If a fallback model is configured (none is by default) and confidence is below 0.4, the fallback runs instead. See [Models](#models).
+- `gpt-6.1-terra` runs by default. If a fallback model is configured (none is by default) and confidence is below 0.4, the fallback runs instead. See [Models](#models).
 
 **Re-identifying** replaces name, description, category, and tags (the UI asks for confirmation first). If the item has a valuation, it is kept but marked stale (`staleAt`, `staleReason: "reidentified"`). This happens on every successful re-identification; no AI judgment decides whether the identification "really" changed.
 
@@ -92,9 +92,9 @@ OpenAI retires `gpt-4o` and `gpt-4o-mini` on 2027-01-14. Models are set by optio
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `AI_IDENTIFY_MODEL` | `gpt-6-luna` | Identification |
+| `AI_IDENTIFY_MODEL` | `gpt-6.1-terra` | Identification |
 | `AI_VALUATION_MODEL` | `gpt-6-luna` | Valuation |
-| `AI_IDENTIFY_FALLBACK_MODEL` | unset (off) | Retries identifications below 0.4 confidence. `gpt-6.1-terra` is supported, but leave this unset until it has been evaluated. |
+| `AI_IDENTIFY_FALLBACK_MODEL` | unset (off) | Retries identifications below 0.4 confidence. Not recommended: in testing, wrong answers came with confidence above 0.9, so a retry would not have run. |
 | `AI_REASONING_EFFORT` | `none` | `none`, `low`, `medium`, `high`, or `xhigh`; GPT-6 models only |
 
 `server/aiModels.ts` builds the request, because GPT-6 models accept different parameters from GPT-4o:
@@ -103,7 +103,7 @@ OpenAI retires `gpt-4o` and `gpt-4o-mini` on 2027-01-14. Models are set by optio
 - `temperature: 0` is sent only when reasoning effort is `none`.
 - Images use `detail: "high"`. On GPT-6 models `auto` can mean `original`, which rejects photos over about 30 megapixels.
 
-Prompts, response validation, and prompt versions did not change with the model. The evaluation of Luna against GPT-4o is planned in [AI-MODEL-COMPARISON-PLAN.md](AI-MODEL-COMPARISON-PLAN.md).
+Prompts, response validation, and prompt versions did not change with the model. The defaults come from a [four-item comparison](AI-MODEL-COMPARISON.md).
 
 ### When OpenAI fails
 

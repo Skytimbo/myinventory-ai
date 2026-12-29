@@ -207,7 +207,7 @@ describe("runEvaluation", () => {
 
     expect(run).toMatchObject({
       mode: "openai",
-      models: { identify: "gpt-6-luna", valuation: "gpt-6-luna", identifyFallback: null, reasoningEffort: "none" },
+      models: { identify: "gpt-6.1-terra", valuation: "gpt-6-luna", identifyFallback: null, reasoningEffort: "none" },
       promptVersions: { identify: "identify-v3", valuation: "valuation-v4" },
       summary: { items: 1, failures: 0, mismatches: 0, skipped: 0 },
       abortedReason: null,
@@ -217,7 +217,7 @@ describe("runEvaluation", () => {
     expect(item.photos[0]).toMatchObject({ file: "1.jpg", bytes: JPEG.length });
     expect(item.identify).toMatchObject({
       promptVersion: "identify-v3",
-      model: "gpt-6-luna",
+      model: "gpt-6.1-terra",
       parsed: { name: "River rock", uncertainty: "low" },
       error: null,
     });
@@ -229,7 +229,7 @@ describe("runEvaluation", () => {
     });
     expect(item.match).toBe(true);
     expect(item.calls.map((call) => [call.action, call.client, call.request.model])).toEqual([
-      ["identify", "cheap", "gpt-6-luna"],
+      ["identify", "cheap", "gpt-6.1-terra"],
       ["estimate", "premium", "gpt-6-luna"],
     ]);
     expect(item.calls[1].response).toEqual(reply(VALUATION_ROCK));
@@ -256,7 +256,7 @@ describe("runEvaluation", () => {
         : reply(VALUATION_ROCK)
     );
 
-    const run = await runEvaluation({ photosDir, clients: { cheap, premium }, models: { ...DEFAULT_MODEL_CONFIG, identifyFallback: "gpt-6.1-terra" } });
+    const run = await runEvaluation({ photosDir, clients: { cheap, premium }, models: { ...DEFAULT_MODEL_CONFIG, identify: "gpt-6-luna", identifyFallback: "gpt-6.1-terra" } });
 
     expect(run.items[0].calls.map((call) => `${call.action}:${call.client}`)).toEqual([
       "identify:cheap",
@@ -315,6 +315,7 @@ describe("runEvaluation", () => {
       photosDir,
       identifyOnly: true,
       clients: { cheap: client, premium: client },
+      models: { ...DEFAULT_MODEL_CONFIG, identify: "gpt-6-luna" },
       maxCostUsd: 0.004, // the first call fits its $0.003 ceiling; the second would not
     });
 

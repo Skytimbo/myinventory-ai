@@ -56,7 +56,10 @@ afterEach(() => {
 });
 
 describe("HTTP request sent to OpenAI", () => {
-  it.each(["identify", "estimateValue"] as const)("%s sends a GPT-6 Luna vision request by default", async (action) => {
+  it.each([
+    ["identify", "gpt-6.1-terra"],
+    ["estimateValue", "gpt-6-luna"],
+  ] as const)("%s sends a %s vision request by default", async (action, model) => {
     const { analyzer, requests } = setup(() => completion(action === "identify" ? IDENTIFIED : NONMARKETABLE));
 
     const result = await (action === "identify" ? analyzer.identify([IMAGE]) : analyzer.estimateValue(VALUATION_INPUT));
@@ -64,7 +67,7 @@ describe("HTTP request sent to OpenAI", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0].url).toBe("https://openai.invalid/v1/chat/completions");
     expect(requests[0].body).toEqual({
-      model: "gpt-6-luna",
+      model,
       messages: [
         {
           role: "user",
@@ -83,7 +86,7 @@ describe("HTTP request sent to OpenAI", () => {
       temperature: 0,
       seed: 42,
     });
-    expect(result.model).toBe("gpt-6-luna");
+    expect(result.model).toBe(model);
   });
 
   it("omits temperature and reserves reasoning tokens when reasoning is on", async () => {
@@ -98,12 +101,12 @@ describe("HTTP request sent to OpenAI", () => {
   it("sends a low-confidence item to the fallback only when one is configured", async () => {
     const unsure = () => completion({ name: "Jar", confidence: 0.1 });
     const off = setup(unsure);
-    const on = setup(unsure, { ...DEFAULT_MODEL_CONFIG, identifyFallback: "gpt-6.1-terra" });
+    const on = setup(unsure, { ...DEFAULT_MODEL_CONFIG, identify: "gpt-6-luna", identifyFallback: "gpt-6.1-terra" });
 
     await off.analyzer.identify([IMAGE]);
     await on.analyzer.identify([IMAGE]);
 
-    expect(off.requests.map(({ body }) => body.model)).toEqual(["gpt-6-luna"]);
+    expect(off.requests.map(({ body }) => body.model)).toEqual(["gpt-6.1-terra"]);
     expect(on.requests.map(({ body }) => body.model)).toEqual(["gpt-6-luna", "gpt-6.1-terra"]);
   });
 
@@ -119,8 +122,8 @@ describe("HTTP request sent to OpenAI", () => {
 });
 
 describe("loadModelConfig", () => {
-  it("defaults to Luna for both actions with no fallback, treating blanks as unset", () => {
-    const expected = { identify: "gpt-6-luna", valuation: "gpt-6-luna", identifyFallback: null, reasoningEffort: "none" };
+  it("defaults to Terra for identification and Luna for valuation with no fallback, treating blanks as unset", () => {
+    const expected = { identify: "gpt-6.1-terra", valuation: "gpt-6-luna", identifyFallback: null, reasoningEffort: "none" };
     expect(loadModelConfig({})).toEqual(expected);
     expect(loadModelConfig({ AI_IDENTIFY_MODEL: " ", AI_IDENTIFY_FALLBACK_MODEL: "" })).toEqual(expected);
   });
@@ -192,7 +195,7 @@ describe("AI failure classification", () => {
     expect(context).toBe("Identify failed:");
     expect(JSON.parse(line)).toMatchObject({
       kind: "billing",
-      model: "gpt-6-luna",
+      model: "gpt-6.1-terra",
       status: 429,
       code: "insufficient_quota",
       requestId: "req_test",
