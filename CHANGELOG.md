@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search Debouncing**: Implemented 300ms debouncing on search input to reduce redundant queries and improve responsiveness
 
 ### Changed
+- **Group Inventory**: Propose, review, and confirm several items from up to four photos of the same group ([docs](docs/GROUP-INVENTORY.md))
 - **AI Models**: GPT-6.1 Terra (identification) and GPT-6 Luna (valuation) replace the retiring GPT-4o models; models are configurable, with an optional identification fallback that is off by default
 - **AI Errors**: Billing, model access, credential, and rate-limit failures now show a specific message and log one sanitized line
 - **API Error Handling**: Standardized backend error responses with consistent `{error, code}` format

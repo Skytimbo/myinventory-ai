@@ -50,6 +50,17 @@ function hashBuffer(buffer: Buffer): string {
 }
 
 /**
+ * The item's photos show several things, but Identify and Estimate Value tell
+ * the model that every photo shows one item, so the answer could describe a neighbour.
+ */
+export class GroupPhotosError extends Error {
+  constructor() {
+    super("This item's photos show several things, so AI identification and valuation aren't available for it yet.");
+    this.name = "GroupPhotosError";
+  }
+}
+
+/**
  * Options for creating a new inventory item
  */
 export interface CreateItemOptions {
@@ -209,6 +220,10 @@ export class ItemService implements IItemService {
       throw new Error("Item not found");
     }
 
+    if (item.identification?.group) {
+      throw new GroupPhotosError();
+    }
+
     const images = await this.readItemImages(item);
 
     const identifyStart = Date.now();
@@ -337,6 +352,9 @@ export class ItemService implements IItemService {
     const item = await this.storage.getItem(itemId);
     if (!item) {
       throw new Error("Item not found");
+    }
+    if (item.identification?.group) {
+      throw new GroupPhotosError();
     }
     if (getIdentificationStatus(item) === "unidentified") {
       throw new Error("Item not identified");

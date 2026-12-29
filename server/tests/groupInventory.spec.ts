@@ -1,0 +1,344 @@
+import { promises as fs } from "fs";
+import os from "os";
+import path from "path";
+import express, { type NextFunction, type Request, type Response } from "express";
+import OpenAI from "openai";
+import request from "supertest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { verifyBackupArchive } from "../../scripts/restore-verify-archive";
+import { DEFAULT_MODEL_CONFIG } from "../aiModels";
+import { GROUP_PROMPT_VERSION, OpenAIAnalyzer, parseGroupIdentification } from "../analyzer";
+import { ApiError } from "../errors";
+import { GroupInventoryService, type ConfirmedProposal } from "../groupInventoryService";
+import { registerRoutes } from "../routes";
+import { createTestServices, FakeObjectStorageService, type FakeDatabaseStorage } from "../services";
+import { DatabaseStorage } from "../storage";
+import type { GroupProposal, InventoryItem } from "@shared/schema";
+import * as answers from "./fixtures/groupAnswers";
+
+const jpeg = (marker: number) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, marker]), Buffer.alloc(80, marker)]);
+
+/** The real analyzer and SDK over a stubbed fetch; nothing is sent */
+function fakeAI(answer: () => object | Response) {
+  const sent: Array<{ model: string; max_completion_tokens: number; messages: Array<{ content: Array<{ type: string; text?: string }> }> }> = [];
+  const client = new OpenAI({
+    apiKey: "test-key",
+    baseURL: "https://openai.invalid/v1",
+    maxRetries: 0,
+    fetch: async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      const reply = answer();
+      return reply instanceof Response
+        ? reply
+        : Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(reply) } }] });
+    },
+  });
+  return { analyzer: new OpenAIAnalyzer(client, client, DEFAULT_MODEL_CONFIG), sent };
+}
+
+async function setup(answer: () => object | Response) {
+  const services = await createTestServices();
+  const { analyzer, sent } = fakeAI(answer);
+  const storage = services.storage as FakeDatabaseStorage;
+  services.groupInventoryService = new GroupInventoryService(storage, services.objectStorage, analyzer);
+  const app = express();
+  app.use(express.json());
+  await registerRoutes(app, services);
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) =>
+    err instanceof ApiError
+      ? res.status(err.status).json({ error: err.message, code: err.code })
+      : res.status(500).json({ error: "Internal Server Error", code: "UNHANDLED" })
+  );
+  const api = request(app);
+  const capture = async (count: number, context: Record<string, string> = {}) => {
+    const session = await api.post("/api/capture-sessions").send({ title: "Group" }).expect(201);
+    let upload = api.post(`/api/capture-sessions/${session.body.id}/batches`);
+    for (let i = 0; i < count; i += 1) upload = upload.attach("photos", jpeg(i + 1), `angle-${i + 1}.jpg`);
+    for (const [key, value] of Object.entries(context)) upload = upload.field(key, value);
+    const { body } = await upload.expect(201);
+    return { batchId: body.batch.id as string, photoIds: body.photos.map((photo: { id: string }) => photo.id) as string[] };
+  };
+  return { api, services, storage, sent, capture };
+}
+
+const keep = (proposal: GroupProposal, change: Partial<ConfirmedProposal> = {}): ConfirmedProposal[] =>
+  proposal.items.map(({ id, name, description, category }) => ({ proposalId: id, name, description, category, contents: [], ...change }));
+
+describe("parseGroupIdentification", () => {
+  it("keeps one item with every supporting photo for overlapping views", () => {
+    const { items } = parseGroupIdentification(answers.overlappingViews, 3);
+    expect(items.map(({ name, photoIndexes, possiblySameAs }) => ({ name, photoIndexes, possiblySameAs }))).toEqual([
+      { name: "Desk lamp", photoIndexes: [1, 0, 2], possiblySameAs: [] },
+      { name: "Red book", photoIndexes: [2], possiblySameAs: [] },
+    ]);
+  });
+
+  it("keeps a kit as one item with its components", () => {
+    const { items, notes } = parseGroupIdentification(answers.kitWithAccessories, 2);
+    expect(items).toHaveLength(1);
+    expect(items[0].components).toEqual(["charger", "spare battery"]);
+    expect(notes).toBe("The closed case may hold more.");
+  });
+
+  it("keeps two similar objects seen together as two items, without a warning", () => {
+    const { items } = parseGroupIdentification(answers.similarObjects, 2);
+    expect(items.map((item) => [item.position, item.possiblySameAs])).toEqual([["Left", []], ["Right", []]]);
+  });
+
+  it("flags same-named objects never seen together, and merges nothing", () => {
+    const { items } = parseGroupIdentification(answers.possibleDoubleCount, 2);
+    expect(items.map((item) => item.possiblySameAs)).toEqual([["p2"], ["p1"], []]);
+  });
+
+  it("carries uncertainty for a partly visible item and drops money", () => {
+    const [item] = parseGroupIdentification(answers.partiallyVisible, 1).items;
+    expect(item).toMatchObject({ partiallyVisible: true, confidence: 0.3, notes: "Only one end shows.", alternatives: ["Rope"] });
+  });
+
+  it("leaves out proposals no photo supports, says so, and cleans up references", () => {
+    const { items, notes } = parseGroupIdentification(answers.unsupported, 2);
+    expect(items.map(({ id, name, photoIndexes, possiblySameAs }) => ({ id, name, photoIndexes, possiblySameAs }))).toEqual([
+      { id: "p1", name: "Real box", photoIndexes: [0, 1], possiblySameAs: ["p2"] },
+      { id: "p2", name: "Similar crate", photoIndexes: [1], possiblySameAs: ["p1"] },
+    ]);
+    expect(notes).toBe("2 AI suggestions were left out: not visible in any photo.");
+    expect(items[0]).not.toHaveProperty("price");
+  });
+
+  it("rejects an answer without a list, but accepts an empty one", () => {
+    expect(() => parseGroupIdentification({}, 1)).toThrow("unexpected response shape");
+    expect(parseGroupIdentification({ items: [] }, 1)).toEqual({ items: [], notes: null });
+  });
+});
+
+describe("group inventory workflow", () => {
+  const password = process.env.INVENTORY_PASSWORD;
+  beforeEach(() => {
+    delete process.env.INVENTORY_PASSWORD;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    if (password !== undefined) process.env.INVENTORY_PASSWORD = password;
+    vi.restoreAllMocks();
+  });
+
+  it("proposes once with Terra, stores the proposal, and creates no items", async () => {
+    const { api, storage, sent, capture } = await setup(() => answers.overlappingViews);
+    const { batchId, photoIds } = await capture(3, { location: "Garage", container: "Blue bin" });
+
+    const [first, second] = await Promise.all([
+      api.post(`/api/capture-batches/${batchId}/group-proposal`).expect(200),
+      api.post(`/api/capture-batches/${batchId}/group-proposal`).expect(200),
+    ]);
+    const later = await api.post(`/api/capture-batches/${batchId}/group-proposal`).expect(200);
+    const read = await api.get(`/api/capture-batches/${batchId}/group`).expect(200);
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ model: "gpt-6.1-terra", max_completion_tokens: 8000 });
+    expect(sent[0].messages[0].content.map((part) => part.type)).toEqual(["image_url", "image_url", "image_url", "text"]);
+    expect(first.body.proposal).toMatchObject({ model: "gpt-6.1-terra", promptVersion: GROUP_PROMPT_VERSION });
+    expect(first.body.proposal.items[0].photoIds).toEqual([photoIds[1], photoIds[0], photoIds[2]]);
+    for (const other of [second, later, read]) expect(other.body.proposal).toEqual(first.body.proposal);
+    expect(read.body.context).toEqual({ location: "Garage", container: "Blue bin" });
+    expect(await storage.getItems()).toEqual([]);
+
+    // The AI's proposal is not presented as the owner's context elsewhere
+    const photos = (await api.get("/api/photos").expect(200)).body;
+    expect(photos[0].context).toEqual({ location: "Garage", container: "Blue bin" });
+  });
+
+  it("creates only confirmed items and separates the owner's statements from AI observations", async () => {
+    const { api, services, storage, capture } = await setup(() => ({
+      items: [...answers.kitWithAccessories.items, { ...answers.partiallyVisible.items[0], id: 2 }, { ...answers.overlappingViews.items[1], id: 3, photos: [2] }],
+    }));
+    const { batchId, photoIds } = await capture(2, { location: "Garage", container: "Blue bin" });
+    const { proposal } = (await api.post(`/api/capture-batches/${batchId}/group-proposal`).expect(200)).body as { proposal: GroupProposal };
+    const [drill, , book] = keep(proposal);
+
+    const { body } = await api
+      .post(`/api/capture-batches/${batchId}/group-items`)
+      .send({ items: [{ ...drill, contents: ["charger", "12 drill bits"] }, { ...book, name: "Atlas", description: "Red atlas." }] })
+      .expect(201);
+
+    const [savedDrill, savedBook] = body.items as InventoryItem[];
+    expect(savedDrill).toMatchObject({
+      name: "Cordless drill",
+      location: "Garage › Blue bin",
+      notes: "Contents: charger, 12 drill bits",
+      tags: ["synthetic"],
+      valuation: null,
+      imageUrls: photoIds.map((id) => `/objects/photos/${id}.jpg`),
+    });
+    expect(Object.entries(savedDrill.userAssertions!).map(([field, a]) => [field, a.source])).toEqual([
+      ["name", "user"],
+      ["location", "batch_context"],
+      ["notes", "user"],
+    ]);
+    // "spare battery" was seen by the AI but never confirmed
+    expect(savedDrill.identification!.group).toMatchObject({
+      observed: { name: "Cordless drill", components: ["charger", "spare battery"] },
+      confirmed: { contents: ["charger", "12 drill bits"] },
+    });
+    expect(savedBook).toMatchObject({ name: "Atlas", tags: [], notes: null, identification: { group: { observed: { name: "Red book" } } } });
+    expect(savedBook.userAssertions).toHaveProperty("description");
+    expect(savedBook.userAssertions).not.toHaveProperty("category");
+
+    const { itemPhotos, photos } = await storage.getEvidenceSnapshot();
+    expect(itemPhotos.filter((link) => link.itemId === savedDrill.id).map((link) => link.photoId)).toEqual(photoIds);
+    expect(itemPhotos.filter((link) => link.itemId === savedBook.id).map((link) => link.photoId)).toEqual([photoIds[1]]);
+    expect(await storage.getItems()).toHaveLength(2);
+
+    // Deleting an item leaves the original photos and the other item alone
+    await api.delete(`/api/items/${savedDrill.id}`).expect(200);
+    expect((await storage.getEvidenceSnapshot()).photos).toEqual(photos);
+    expect(await services.objectStorage.read(photos[0].objectPath)).toEqual(jpeg(1));
+    expect(await services.objectStorage.read(photos[1].objectPath)).toEqual(jpeg(2));
+    expect(await storage.getItem(savedBook.id)).toBeDefined();
+  });
+
+  it("backs up the proposal, items, and shared photos in an archive that verifies", async () => {
+    const { api, services, capture } = await setup(() => answers.similarObjects);
+    const { batchId } = await capture(2, { location: "Shelf" });
+    const { proposal } = (await api.post(`/api/capture-batches/${batchId}/group-proposal`)).body;
+    await api.post(`/api/capture-batches/${batchId}/group-items`).send({ items: keep(proposal) }).expect(201);
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "group-backup-"));
+    try {
+      (services.objectStorage as FakeObjectStorageService).setLocalStorageDir(path.join(dir, "source"));
+      const { body } = await api
+        .get("/api/backup")
+        .buffer(true)
+        .parse((res, done) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+          res.on("end", () => done(null, Buffer.concat(chunks)));
+        })
+        .expect(200);
+      const archivePath = path.join(dir, "backup.tar.gz");
+      await fs.writeFile(archivePath, body);
+      const { items, evidence } = await verifyBackupArchive({ archivePath, restoreUploadsDir: path.join(dir, "restored") });
+
+      expect(items).toHaveLength(2);
+      expect(evidence.captureBatches[0].context).toMatchObject({ location: "Shelf", groupProposal: { items: [{ id: "p1" }, { id: "p2" }] } });
+      expect(evidence.itemPhotos).toHaveLength(3);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("saves a group once, however often or concurrently it is confirmed", async () => {
+    const { api, storage, capture } = await setup(() => answers.similarObjects);
+    const { batchId } = await capture(2);
+    const { proposal } = (await api.post(`/api/capture-batches/${batchId}/group-proposal`)).body;
+    const save = (items: ConfirmedProposal[]) => api.post(`/api/capture-batches/${batchId}/group-items`).send({ items });
+
+    const responses = await Promise.all([save(keep(proposal)), save(keep(proposal)), save(keep(proposal))]);
+    const again = await save(keep(proposal)).expect(200);
+    const changed = await save(keep(proposal, { name: "Other" })).expect(409);
+
+    expect(responses.map((r) => r.status).sort()).toEqual([200, 200, 201]);
+    expect(again.body.alreadySaved).toBe(true);
+    expect(changed.body).toEqual({ code: "ALREADY_CONFIRMED", error: "This group was already saved as 2 items. Edit them in your inventory." });
+    expect((await storage.getItems()).map((item) => item.name)).toEqual(["Blue mug", "Blue mug"]);
+    expect((await storage.getEvidenceSnapshot()).itemPhotos).toHaveLength(3);
+  });
+
+  it("finishes photo links if an earlier save was interrupted", async () => {
+    const { api, storage, capture } = await setup(() => answers.similarObjects);
+    const { batchId } = await capture(2);
+    const { proposal } = (await api.post(`/api/capture-batches/${batchId}/group-proposal`)).body;
+    vi.spyOn(storage, "linkPhotos").mockRejectedValueOnce(new Error("connection lost"));
+
+    await api.post(`/api/capture-batches/${batchId}/group-items`).send({ items: keep(proposal) }).expect(500);
+    await api.post(`/api/capture-batches/${batchId}/group-items`).send({ items: keep(proposal) }).expect(200);
+
+    expect(await storage.getItems()).toHaveLength(2);
+    expect((await storage.getEvidenceSnapshot()).itemPhotos).toHaveLength(3);
+  });
+
+  it("keeps the photos and allows a retry when the AI fails", async () => {
+    let answer: () => object | Response = () =>
+      Response.json({ error: { code: "insufficient_quota", type: "insufficient_quota" } }, { status: 429 });
+    const { api, storage, capture } = await setup(() => answer());
+    const { batchId } = await capture(1);
+
+    const failed = await api.post(`/api/capture-batches/${batchId}/group-proposal`).expect(502);
+    expect(failed.body.code).toBe("GROUP_IDENTIFY_FAILED");
+    expect(failed.body.error).toMatch(/credit.*Your photos are saved\.$/);
+    expect((await storage.getEvidenceSnapshot()).photos).toHaveLength(1);
+
+    answer = () => answers.partiallyVisible;
+    await api.post(`/api/capture-batches/${batchId}/group-proposal`).expect(200);
+  });
+
+  it("rejects bad requests without calling the AI or saving anything", async () => {
+    const { api, storage, sent, capture } = await setup(() => answers.partiallyVisible);
+    const five = await capture(5);
+    await api.post(`/api/capture-batches/${five.batchId}/group-proposal`).expect(400);
+    await api.get("/api/capture-batches/not-a-uuid/group").expect(404);
+    await api.post("/api/capture-batches/00000000-0000-4000-8000-000000000000/group-proposal").expect(404);
+    expect(sent).toHaveLength(0);
+
+    const { batchId } = await capture(1);
+    const item = { proposalId: "p1", name: "Cord", description: "", category: "Other", contents: [] };
+    const save = (items: object[]) => api.post(`/api/capture-batches/${batchId}/group-items`).send({ items });
+    expect((await save([item]).expect(409)).body.code).toBe("NOT_ANALYZED");
+    await api.post(`/api/capture-batches/${batchId}/group-proposal`).expect(200);
+    await save([]).expect(400);
+    await save([{ ...item, name: " " }]).expect(400);
+    await save([{ ...item, proposalId: "p9" }]).expect(400);
+    await save([item, item]).expect(400);
+    expect(await storage.getItems()).toEqual([]);
+  });
+
+  it("refuses single-item identification and valuation on group photos, without calling the AI", async () => {
+    const { api, services, capture } = await setup(() => answers.partiallyVisible);
+    const identify = vi.spyOn(services.analyzer, "identify");
+    const estimate = vi.spyOn(services.analyzer, "estimateValue");
+    const { batchId } = await capture(1);
+    const { proposal } = (await api.post(`/api/capture-batches/${batchId}/group-proposal`)).body;
+    const { items } = (await api.post(`/api/capture-batches/${batchId}/group-items`).send({ items: keep(proposal) })).body;
+
+    for (const action of ["identify", "estimate-value"]) {
+      const { body } = await api.post(`/api/items/${items[0].id}/${action}`).expect(409);
+      expect(body.code).toBe("GROUP_PHOTOS");
+    }
+    expect(identify).not.toHaveBeenCalled();
+    expect(estimate).not.toHaveBeenCalled();
+  });
+
+  // Needs PostgreSQL on this machine; see aiWorkflow.spec.ts for why CI skips it
+  const databaseUrl = process.env.CI ? undefined : process.env.DATABASE_URL_TEST;
+  it.skipIf(!databaseUrl)("saves once in PostgreSQL under concurrent confirmation", async () => {
+    const previous = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = databaseUrl;
+    const storage = await DatabaseStorage.create().finally(() => {
+      if (previous === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = previous;
+    });
+    try {
+      const objects = new FakeObjectStorageService();
+      const service = new GroupInventoryService(storage, objects, fakeAI(() => answers.similarObjects).analyzer);
+      const now = new Date().toISOString();
+      const session = await storage.createCaptureSession({ title: "Group", createdAt: now });
+      const batch = await storage.createCaptureBatch({ sessionId: session.id, context: { location: "Shelf" }, createdAt: now });
+      for (const marker of [1, 2]) {
+        const path = `photos/${batch.id}-${marker}.jpg`;
+        await objects.save(path, jpeg(marker));
+        await storage.createPhoto({ batchId: batch.id, objectPath: `/objects/${path}`, sha256: "0".repeat(64), bytes: 89, mimeType: "image/jpeg", source: "batch_upload", createdAt: new Date(Date.now() + marker).toISOString() });
+      }
+      const { proposal } = await service.propose(batch.id);
+      const results = await Promise.all([1, 2, 3, 4].map(() => service.confirm(batch.id, keep(proposal!))));
+
+      expect(results.filter((result) => !result.alreadySaved)).toHaveLength(1);
+      await expect(service.confirm(batch.id, keep(proposal!).slice(0, 1))).rejects.toMatchObject({ code: "ALREADY_CONFIRMED" });
+      const view = await service.getGroup(batch.id);
+      expect(view.context).toEqual({ location: "Shelf" });
+      expect(view.savedItems.map((item) => item.location)).toEqual(["Shelf", "Shelf"]);
+      const links = (await storage.getEvidenceSnapshot()).itemPhotos.filter((link) => view.savedItems.some((item) => item.id === link.itemId));
+      expect(links).toHaveLength(3);
+      for (const item of view.savedItems) await storage.deleteItem(item.id);
+    } finally {
+      await storage.close();
+    }
+  });
+});

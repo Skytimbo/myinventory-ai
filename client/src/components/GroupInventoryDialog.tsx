@@ -1,0 +1,511 @@
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, Camera, Check, Images, Loader2, Undo2, X } from "lucide-react";
+import type { BatchContext, GroupProposal, GroupProposalItem, InventoryItem, Photo } from "@shared/schema";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { useToast } from "@/hooks/use-toast";
+import { describeContext, invalidateCaptureQueries } from "@/lib/captureQueries";
+import { proposalConcerns } from "@/lib/groupInventory";
+import { apiErrorMessage, apiRequest } from "@/lib/queryClient";
+import { cn } from "@/lib/utils";
+
+const MAX_PHOTOS = 4;
+const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // the server's limit per photo
+/** Remembers an unfinished group, so a page reload resumes it */
+const RESUME_KEY = "groupInventoryBatch";
+
+interface GroupView {
+  batchId: string;
+  context: BatchContext;
+  photos: Photo[];
+  proposal: GroupProposal | null;
+  savedItems: InventoryItem[];
+}
+
+/** The owner's working copy of one proposal */
+interface Draft {
+  include: boolean;
+  name: string;
+  description: string;
+  category: string;
+  contents: string[];
+}
+
+type Step = "photograph" | "review" | "confirm";
+
+const toDraft = (item: GroupProposalItem): Draft => ({
+  include: true,
+  name: item.name,
+  description: item.description,
+  category: item.category,
+  // AI-observed parts start unconfirmed
+  contents: [],
+});
+
+interface GroupInventoryDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+/** Inventory several things from up to four photos: photograph, review, confirm */
+export function GroupInventoryDialog({ open, onOpenChange }: GroupInventoryDialogProps) {
+  const { toast } = useToast();
+  const [step, setStep] = useState<Step>("photograph");
+  const [files, setFiles] = useState<File[]>([]);
+  const [place, setPlace] = useState({ location: "", container: "" });
+  const [group, setGroup] = useState<GroupView | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const reset = () => {
+    localStorage.removeItem(RESUME_KEY);
+    setStep("photograph");
+    setFiles([]);
+    setPlace({ location: "", container: "" });
+    setGroup(null);
+    setDrafts({});
+  };
+
+  const showGroup = (view: GroupView) => {
+    setGroup(view);
+    if (view.proposal) {
+      setDrafts(Object.fromEntries(view.proposal.items.map((item) => [item.id, toDraft(item)])));
+      setStep("review");
+    }
+  };
+
+  // Resume after a reload. Reading a group never runs AI.
+  useEffect(() => {
+    const batchId = localStorage.getItem(RESUME_KEY);
+    if (!open || group || !batchId) return;
+    let current = true;
+    setBusy("Opening your unfinished group…");
+    apiRequest("GET", `/api/capture-batches/${batchId}/group`)
+      .then((response) => response.json())
+      .then((view: GroupView) => {
+        if (!current) return;
+        if (view.savedItems.length) localStorage.removeItem(RESUME_KEY);
+        else showGroup(view);
+      })
+      .catch((error) => {
+        if (error instanceof Error && error.message.startsWith("404")) localStorage.removeItem(RESUME_KEY);
+      })
+      .finally(() => current && setBusy(null));
+    return () => {
+      current = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const fail = (title: string, error: unknown) =>
+    toast({ title, description: apiErrorMessage(error, "Check your connection and try again."), variant: "destructive" });
+
+  const addFiles = (added: File[]) => {
+    const usable = added.filter((file) => file.size <= MAX_PHOTO_BYTES);
+    if (usable.length < added.length) {
+      toast({ title: "Photo too large", description: "Each photo can be up to 10 MB.", variant: "destructive" });
+    }
+    if (files.length + usable.length > MAX_PHOTOS) {
+      toast({ title: `Up to ${MAX_PHOTOS} photos`, description: "Extra photos were not added." });
+    }
+    setFiles([...files, ...usable].slice(0, MAX_PHOTOS));
+  };
+
+  const findItems = async () => {
+    try {
+      let view = group;
+      if (!view) {
+        setBusy("Saving photos…");
+        const session = await (await apiRequest("POST", "/api/capture-sessions", { title: "Group inventory" })).json();
+        const form = new FormData();
+        files.forEach((file) => form.append("photos", file));
+        Object.entries(place).forEach(([key, value]) => value.trim() && form.append(key, value.trim()));
+        const saved = await (await apiRequest("POST", `/api/capture-sessions/${session.id}/batches`, form)).json();
+        // From here a retry reuses these photos instead of uploading them again
+        view = { batchId: saved.batch.id, context: saved.batch.context, photos: saved.photos, proposal: null, savedItems: [] };
+        localStorage.setItem(RESUME_KEY, view.batchId);
+        setGroup(view);
+        void invalidateCaptureQueries();
+      }
+      setBusy("Finding items…");
+      showGroup(await (await apiRequest("POST", `/api/capture-batches/${view.batchId}/group-proposal`)).json());
+    } catch (error) {
+      fail("Could not find items", error);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const items = group?.proposal?.items ?? [];
+  const included = items.filter((item) => drafts[item.id]?.include);
+  const unnamed = included.some((item) => !drafts[item.id].name.trim() || !drafts[item.id].category.trim());
+  const placeText = describeContext(group?.context ?? null);
+
+  const save = async () => {
+    if (!group) return;
+    setBusy("Saving items…");
+    try {
+      const response = await apiRequest("POST", `/api/capture-batches/${group.batchId}/group-items`, {
+        items: included.map((item) => {
+          const { name, description, category, contents } = drafts[item.id];
+          return { proposalId: item.id, name: name.trim(), description: description.trim(), category: category.trim(), contents };
+        }),
+      });
+      const result: { items: InventoryItem[] } = await response.json();
+      await invalidateCaptureQueries();
+      toast({ title: `${result.items.length} item${result.items.length === 1 ? "" : "s"} added`, description: placeText || undefined });
+      reset();
+      onOpenChange(false);
+    } catch (error) {
+      fail("Could not save items", error);
+      if (error instanceof Error && error.message.includes("ALREADY_CONFIRMED")) {
+        await invalidateCaptureQueries();
+        reset();
+        onOpenChange(false);
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const update = (id: string, change: Partial<Draft>) =>
+    setDrafts((current) => ({ ...current, [id]: { ...current[id], ...change } }));
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+      <DialogContent className="flex max-h-[95dvh] max-w-lg flex-col gap-3 p-4" data-testid="dialog-group-inventory">
+        <DialogHeader>
+          <DialogTitle>
+            {step === "photograph" ? "Inventory a group" : step === "review" ? "Review the list" : "Save these items?"}
+          </DialogTitle>
+          <DialogDescription>
+            {step === "photograph"
+              ? `Take 1 to ${MAX_PHOTOS} photos of the same things from different angles.`
+              : step === "review"
+                ? "AI suggestions. Correct names and leave out anything wrong. Nothing is saved yet."
+                : "Check the list, then confirm."}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1">
+          {step === "photograph" && (
+            <PhotographStep
+              files={files}
+              savedPhotos={group?.photos ?? null}
+              place={place}
+              disabled={Boolean(busy)}
+              onAdd={addFiles}
+              onRemove={(index) => setFiles(files.filter((_, i) => i !== index))}
+              onPlace={setPlace}
+            />
+          )}
+
+          {step === "review" && group?.proposal && (
+            <>
+              {placeText && <p className="text-sm">Location: <strong>{placeText}</strong></p>}
+              {group.proposal.notes && (
+                <p className="rounded-md bg-amber-50 p-2 text-sm text-amber-900" data-testid="text-group-notes">
+                  {group.proposal.notes}
+                </p>
+              )}
+              {items.length === 0 && <p className="text-sm">No separate items were found. Try clearer or closer photos.</p>}
+              {items.map((item) => (
+                <ProposalCard
+                  key={item.id}
+                  item={item}
+                  all={items}
+                  photos={group.photos}
+                  draft={drafts[item.id]}
+                  onChange={(change) => update(item.id, change)}
+                />
+              ))}
+            </>
+          )}
+
+          {step === "confirm" && (
+            <div className="space-y-2" data-testid="summary-group">
+              {placeText && <p className="text-sm">Location: <strong>{placeText}</strong></p>}
+              <ol className="list-decimal space-y-1 pl-5">
+                {included.map((item) => (
+                  <li key={item.id}>
+                    {drafts[item.id].name.trim()}
+                    {item.position && included.some((other) => other !== item && drafts[other.id].name.trim() === drafts[item.id].name.trim()) && (
+                      <span className="block text-sm text-muted-foreground">{item.position}</span>
+                    )}
+                    {drafts[item.id].contents.length > 0 && (
+                      <span className="block text-sm text-muted-foreground">Contents: {drafts[item.id].contents.join(", ")}</span>
+                    )}
+                  </li>
+                ))}
+              </ol>
+              {included.length < items.length && (
+                <p className="text-sm text-muted-foreground">{items.length - included.length} left out</p>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex gap-2 border-t pt-3">
+          {step === "photograph" && (
+            <>
+              {group && (
+                <Button variant="outline" onClick={reset} disabled={Boolean(busy)} data-testid="button-group-restart">
+                  Start over
+                </Button>
+              )}
+              <Button
+                className="h-11 flex-1"
+                onClick={findItems}
+                disabled={Boolean(busy) || (!group && files.length === 0)}
+                data-testid="button-find-items"
+              >
+                {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                {busy ?? (group ? "Try again" : "Find items")}
+              </Button>
+            </>
+          )}
+          {step === "review" && (
+            <>
+              <Button variant="outline" className="h-11" onClick={reset} data-testid="button-group-restart">
+                Start over
+              </Button>
+              <Button
+                className="h-11 flex-1"
+                onClick={() => setStep("confirm")}
+                disabled={included.length === 0 || unnamed}
+                data-testid="button-review-done"
+              >
+                Continue with {included.length} item{included.length === 1 ? "" : "s"}
+              </Button>
+            </>
+          )}
+          {step === "confirm" && (
+            <>
+              <Button variant="outline" className="h-11" onClick={() => setStep("review")} disabled={Boolean(busy)} data-testid="button-group-back">
+                Back
+              </Button>
+              <Button className="h-11 flex-1" onClick={save} disabled={Boolean(busy)} data-testid="button-group-save">
+                {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
+                {busy ?? `Confirm and save ${included.length}`}
+              </Button>
+            </>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function PhotographStep(props: {
+  files: File[];
+  /** Set once uploaded; the photos can then no longer change */
+  savedPhotos: Photo[] | null;
+  place: { location: string; container: string };
+  disabled: boolean;
+  onAdd: (files: File[]) => void;
+  onRemove: (index: number) => void;
+  onPlace: (place: { location: string; container: string }) => void;
+}) {
+  const { files, savedPhotos, place, disabled, onAdd, onRemove, onPlace } = props;
+  const camera = useRef<HTMLInputElement>(null);
+  const library = useRef<HTMLInputElement>(null);
+  const [previews, setPreviews] = useState<string[]>([]);
+
+  useEffect(() => {
+    const urls = files.map((file) => URL.createObjectURL(file));
+    setPreviews(urls);
+    return () => urls.forEach((url) => URL.revokeObjectURL(url));
+  }, [files]);
+
+  const picked = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const chosen = Array.from(event.target.files ?? []);
+    event.target.value = ""; // allows the same photo to be picked again after removal
+    if (chosen.length) onAdd(chosen);
+  };
+
+  if (savedPhotos) {
+    return (
+      <div className="space-y-2">
+        <PhotoStrip photos={savedPhotos} />
+        <p className="text-sm text-muted-foreground">These photos are saved.</p>
+      </div>
+    );
+  }
+
+  const full = files.length >= MAX_PHOTOS;
+  // Listing JPEG makes iPhones convert HEIC photos
+  const accept = "image/jpeg,image/png,image/webp";
+  return (
+    <>
+      <input ref={camera} type="file" accept={accept} capture="environment" className="hidden" onChange={picked} data-testid="input-group-camera" />
+      <input ref={library} type="file" accept={accept} multiple className="hidden" onChange={picked} data-testid="input-group-files" />
+      <div className="grid grid-cols-2 gap-2">
+        <Button className="h-14" onClick={() => camera.current?.click()} disabled={disabled || full} data-testid="button-group-camera">
+          <Camera className="mr-2 h-5 w-5" /> Take photo
+        </Button>
+        <Button variant="outline" className="h-14" onClick={() => library.current?.click()} disabled={disabled || full} data-testid="button-group-library">
+          <Images className="mr-2 h-5 w-5" /> Choose
+        </Button>
+      </div>
+      {previews.length > 0 && (
+        <div className="grid grid-cols-4 gap-2" data-testid="group-previews">
+          {previews.map((url, index) => (
+            <div key={url} className="relative aspect-square overflow-hidden rounded-md border">
+              <img src={url} alt={`Angle ${index + 1}`} className="h-full w-full object-cover" />
+              <button
+                type="button"
+                className="absolute right-0 top-0 rounded-bl-md bg-black/60 p-1.5 text-white"
+                onClick={() => onRemove(index)}
+                disabled={disabled}
+                aria-label={`Remove photo ${index + 1}`}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="grid grid-cols-2 gap-2">
+        {(["location", "container"] as const).map((key) => (
+          <div key={key} className="space-y-1">
+            <Label htmlFor={`group-${key}`}>{key === "location" ? "Location" : "Container"}</Label>
+            <Input
+              id={`group-${key}`}
+              className="text-base"
+              placeholder={key === "location" ? "e.g. Garage" : "e.g. Blue bin"}
+              maxLength={90}
+              value={place[key]}
+              disabled={disabled}
+              onChange={(event) => onPlace({ ...place, [key]: event.target.value })}
+              data-testid={`input-group-${key}`}
+            />
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function PhotoStrip({ photos, label }: { photos: Photo[]; label?: (photo: Photo) => string }) {
+  return (
+    <div className="flex gap-2">
+      {photos.map((photo, index) => (
+        <a key={photo.id} href={photo.objectPath} target="_blank" rel="noreferrer" className="w-16 text-center text-[11px] text-muted-foreground">
+          <img src={photo.objectPath} alt={label?.(photo) ?? `Photo ${index + 1}`} className="aspect-square w-full rounded-md border object-cover" />
+          {label?.(photo)}
+        </a>
+      ))}
+    </div>
+  );
+}
+
+function ProposalCard(props: {
+  item: GroupProposalItem;
+  all: GroupProposalItem[];
+  photos: Photo[];
+  draft: Draft;
+  onChange: (change: Partial<Draft>) => void;
+}) {
+  const { item, all, photos, draft, onChange } = props;
+  const [added, setAdded] = useState("");
+  const concerns = proposalConcerns(item, all);
+  const number = all.indexOf(item) + 1;
+
+  if (!draft.include) {
+    return (
+      <div className="flex items-center justify-between rounded-md border border-dashed p-3 text-muted-foreground" data-testid={`proposal-${item.id}`}>
+        <span className="line-through">{number}. {draft.name || item.name}</span>
+        <Button variant="ghost" size="sm" onClick={() => onChange({ include: true })} data-testid={`button-restore-${item.id}`}>
+          <Undo2 className="mr-1 h-4 w-4" /> Put back
+        </Button>
+      </div>
+    );
+  }
+
+  const toggle = (part: string) =>
+    onChange({ contents: draft.contents.includes(part) ? draft.contents.filter((x) => x !== part) : [...draft.contents, part] });
+  const addPart = () => {
+    const part = added.trim();
+    if (part && !draft.contents.includes(part)) onChange({ contents: [...draft.contents, part] });
+    setAdded("");
+  };
+  const parts = [...item.components, ...draft.contents.filter((part) => !item.components.includes(part))];
+
+  return (
+    <div className={cn("space-y-2 rounded-md border p-3", concerns.length > 0 && "border-amber-400")} data-testid={`proposal-${item.id}`}>
+      <div className="flex items-center gap-2">
+        <span className="text-sm text-muted-foreground">{number}.</span>
+        <Input
+          className="text-base font-medium"
+          aria-label={`Name of item ${number}`}
+          maxLength={120}
+          value={draft.name}
+          onChange={(event) => onChange({ name: event.target.value })}
+          data-testid={`input-name-${item.id}`}
+        />
+        <Button variant="ghost" className="shrink-0 px-2" onClick={() => onChange({ include: false })} data-testid={`button-exclude-${item.id}`}>
+          <X className="mr-1 h-4 w-4" /> Leave out
+        </Button>
+      </div>
+      <p className="text-sm text-muted-foreground">
+        AI saw: {item.description}
+        {item.position && ` ${item.position}.`}
+      </p>
+      {concerns.length > 0 && (
+        <ul className="space-y-1 text-sm text-amber-800" data-testid={`concerns-${item.id}`}>
+          {concerns.map((concern) => (
+            <li key={concern} className="flex gap-1">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> {concern}
+            </li>
+          ))}
+        </ul>
+      )}
+      <PhotoStrip
+        photos={item.photoIds.map((id) => photos.find((photo) => photo.id === id)).filter((photo): photo is Photo => Boolean(photo))}
+        label={(photo) => `Photo ${photos.indexOf(photo) + 1}`}
+      />
+      <details className="text-sm" open={item.components.length > 0}>
+        <summary className="cursor-pointer py-1">Contents and details</summary>
+        <div className="space-y-2 pt-1">
+          {item.components.length > 0 && <p className="text-muted-foreground">Tap each part you confirm is included.</p>}
+          <div className="flex flex-wrap gap-2">
+            {parts.map((part) => {
+              const confirmed = draft.contents.includes(part);
+              return (
+                <button key={part} type="button" aria-pressed={confirmed} onClick={() => toggle(part)} data-testid={`part-${item.id}-${part}`}>
+                  <Badge variant={confirmed ? "default" : "outline"} className="py-1.5 text-sm">
+                    {confirmed && <Check className="mr-1 h-3 w-3" />}
+                    {part}
+                    {!confirmed && <span className="ml-1 font-normal text-muted-foreground">AI saw</span>}
+                  </Badge>
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex gap-2">
+            <Input
+              className="text-base"
+              placeholder="Add contents, e.g. 12 drill bits"
+              aria-label={`Add contents of item ${number}`}
+              maxLength={80}
+              value={added}
+              onChange={(event) => setAdded(event.target.value)}
+              onKeyDown={(event) => event.key === "Enter" && addPart()}
+              onBlur={addPart}
+              data-testid={`input-part-${item.id}`}
+            />
+            <Button variant="outline" onClick={addPart}>Add</Button>
+          </div>
+          <Label htmlFor={`category-${item.id}`}>Category</Label>
+          <Input id={`category-${item.id}`} className="text-base" maxLength={60} value={draft.category} onChange={(event) => onChange({ category: event.target.value })} data-testid={`input-category-${item.id}`} />
+          <Label htmlFor={`description-${item.id}`}>Description</Label>
+          <Textarea id={`description-${item.id}`} className="text-base" rows={2} maxLength={1000} value={draft.description} onChange={(event) => onChange({ description: event.target.value })} data-testid={`input-description-${item.id}`} />
+        </div>
+      </details>
+    </div>
+  );
+}

@@ -5,6 +5,8 @@ import {
   type InsertPhoto,
   type InventoryItem,
   type InsertInventoryItem,
+  type InsertInventoryItemWithId,
+  type StoredBatchContext,
   type ItemPhoto,
   type Photo,
   captureBatches,
@@ -50,6 +52,10 @@ export interface IEvidenceStore {
   createCaptureSession(input: { title: string; notes?: string | null; createdAt: string }): Promise<CaptureSession>;
   getCaptureSession(id: string): Promise<CaptureSession | undefined>;
   createCaptureBatch(input: { sessionId: string; context: BatchContext; createdAt: string }): Promise<CaptureBatch>;
+  getCaptureBatch(id: string): Promise<CaptureBatch | undefined>;
+  updateBatchContext(id: string, context: StoredBatchContext): Promise<void>;
+  /** A batch's photos in capture order */
+  getBatchPhotos(batchId: string): Promise<Photo[]>;
   createPhoto(photo: InsertPhoto): Promise<Photo>;
   /** Photos with these ids, in the order requested; missing ids are omitted */
   getPhotos(ids: string[]): Promise<Photo[]>;
@@ -63,6 +69,8 @@ export interface IStorage extends IEvidenceStore {
   getItems(): Promise<InventoryItem[]>;
   getItem(id: string): Promise<InventoryItem | undefined>;
   createItem(item: InsertInventoryItem): Promise<InventoryItem>;
+  /** All or nothing: rejects without saving any if one id already exists */
+  createItemsWithIds(items: InsertInventoryItemWithId[]): Promise<InventoryItem[]>;
   updateItem(id: string, updates: Partial<InsertInventoryItem>): Promise<InventoryItem | null>;
   deleteItem(id: string): Promise<boolean>;
 }
@@ -164,6 +172,11 @@ export class DatabaseStorage implements IStorage {
     return results[0];
   }
 
+  async createItemsWithIds(items: InsertInventoryItemWithId[]): Promise<InventoryItem[]> {
+    // One statement, so it is atomic on both drivers
+    return this.db.insert(inventoryItems).values(items).returning();
+  }
+
   async updateItem(id: string, updates: Partial<InsertInventoryItem>): Promise<InventoryItem | null> {
     const results = await this.db
       .update(inventoryItems)
@@ -204,6 +217,19 @@ export class DatabaseStorage implements IStorage {
     return batch;
   }
 
+  async getCaptureBatch(id: string): Promise<CaptureBatch | undefined> {
+    const [batch] = await this.db.select().from(captureBatches).where(eq(captureBatches.id, id)).limit(1);
+    return batch;
+  }
+
+  async updateBatchContext(id: string, context: StoredBatchContext): Promise<void> {
+    await this.db.update(captureBatches).set({ context }).where(eq(captureBatches.id, id));
+  }
+
+  async getBatchPhotos(batchId: string): Promise<Photo[]> {
+    return this.db.select().from(photos).where(eq(photos.batchId, batchId)).orderBy(asc(photos.createdAt), asc(photos.id));
+  }
+
   async createPhoto(photo: InsertPhoto): Promise<Photo> {
     const [created] = await this.db.insert(photos).values(photo).returning();
     return created;
@@ -235,7 +261,8 @@ export class DatabaseStorage implements IStorage {
         .where(and(eq(itemPhotos.itemId, itemId), eq(itemPhotos.photoId, photoId)))
         .limit(1);
       if (existing) continue;
-      await this.db.insert(itemPhotos).values({ itemId, photoId, position, createdAt });
+      // A concurrent request may add the same link between the check and here
+      await this.db.insert(itemPhotos).values({ itemId, photoId, position, createdAt }).onConflictDoNothing();
       position += 1;
     }
   }

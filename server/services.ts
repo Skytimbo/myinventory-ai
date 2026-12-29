@@ -19,11 +19,13 @@ import type { EvidenceSnapshot, IStorage } from "./storage";
 import type { IObjectStorage } from "./objectStorage";
 import type {
   IAnalyzer,
+  GroupIdentificationResult,
   IdentificationResult,
   ValuationInput,
   ValuationResult,
 } from "./analyzer";
 import type { IItemService } from "./itemService";
+import { GroupInventoryService } from "./groupInventoryService";
 import { PhotoService } from "./photoService";
 import { loadModelConfig, type AIModelConfig } from "./aiModels";
 import type {
@@ -33,8 +35,10 @@ import type {
   InsertPhoto,
   InventoryItem,
   InsertInventoryItem,
+  InsertInventoryItemWithId,
   ItemPhoto,
   Photo,
+  StoredBatchContext,
 } from "@shared/schema";
 
 /**
@@ -150,6 +154,9 @@ export interface AppServices {
   /** Capture evidence: photo ingestion, registration, and listing */
   photoService: PhotoService;
 
+  /** Several items from one group of photos */
+  groupInventoryService: GroupInventoryService;
+
   /** OpenAI client for first-pass identification */
   openaiCheap: import("openai").default;
 
@@ -206,6 +213,7 @@ export async function createProdServices(
   const analyzer = await createAnalyzer(config, openaiCheap, openaiPremium);
   const itemService = new ItemService(storage, objectStorage, analyzer);
   const photoService = new PhotoService(storage, objectStorage);
+  const groupInventoryService = new GroupInventoryService(storage, objectStorage, analyzer);
 
   return {
     storage,
@@ -213,6 +221,7 @@ export async function createProdServices(
     analyzer,
     itemService,
     photoService,
+    groupInventoryService,
     openaiCheap,
     openaiPremium,
   };
@@ -271,6 +280,19 @@ export class FakeDatabaseStorage implements IStorage {
     };
     this.photoRecords.set(created.id, created);
     return created;
+  }
+
+  async getCaptureBatch(id: string): Promise<CaptureBatch | undefined> {
+    return this.batches.get(id);
+  }
+
+  async updateBatchContext(id: string, context: StoredBatchContext): Promise<void> {
+    const batch = this.batches.get(id);
+    if (batch) this.batches.set(id, { ...batch, context });
+  }
+
+  async getBatchPhotos(batchId: string): Promise<Photo[]> {
+    return Array.from(this.photoRecords.values()).filter((photo) => photo.batchId === batchId);
   }
 
   async getPhotos(ids: string[]): Promise<Photo[]> {
@@ -353,6 +375,15 @@ export class FakeDatabaseStorage implements IStorage {
 
     this.items.set(id, newItem);
     return newItem;
+  }
+
+  async createItemsWithIds(items: InsertInventoryItemWithId[]): Promise<InventoryItem[]> {
+    if (items.some((item) => this.items.has(item.id))) throw new Error("inventory_items primary key violation");
+    const created = items.map(
+      (item) => ({ createdAt: new Date().toISOString(), estimatedValue: null, ...item }) as InventoryItem
+    );
+    created.forEach((item) => this.items.set(item.id, item));
+    return created;
   }
 
   async deleteItem(id: string): Promise<boolean> {
@@ -568,7 +599,7 @@ export class FakeObjectStorageService implements IObjectStorage {
  */
 export class FakeAnalyzer implements IAnalyzer {
   readonly capabilities = {
-    supportsMultiItem: false,
+    supportsMultiItem: true,
   };
 
   async identify(_images: Buffer[]): Promise<IdentificationResult> {
@@ -584,6 +615,11 @@ export class FakeAnalyzer implements IAnalyzer {
       promptVersion: "identify-test",
       raw: null,
     };
+  }
+
+  async identifyGroup(images: Buffer[]): Promise<GroupIdentificationResult> {
+    const { MockAnalyzer } = await import("./analyzer");
+    return new MockAnalyzer().identifyGroup(images);
   }
 
   async estimateValue(_input: ValuationInput): Promise<ValuationResult> {
@@ -626,6 +662,7 @@ export async function createTestServices(
   const analyzer = new FakeAnalyzer();
   const itemService = new ItemService(storage, objectStorage, analyzer);
   const photoService = new PhotoService(storage, objectStorage);
+  const groupInventoryService = new GroupInventoryService(storage, objectStorage, analyzer);
 
   return {
     storage,
@@ -633,6 +670,7 @@ export async function createTestServices(
     analyzer,
     itemService,
     photoService,
+    groupInventoryService,
     openaiCheap: {} as any,
     openaiPremium: {} as any,
   };

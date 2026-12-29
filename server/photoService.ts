@@ -67,6 +67,12 @@ export function sha256(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
 }
 
+/** What the owner entered, without the AI proposal stored beside it */
+function ownerContext(batch: CaptureBatch): BatchContext {
+  const { groupProposal: _proposal, ...context } = batch.context;
+  return context;
+}
+
 export class PhotoService {
   constructor(
     private storage: IStorage,
@@ -224,7 +230,7 @@ export class PhotoService {
         itemIds: snapshot.itemPhotos.filter((link) => link.photoId === photo.id).map((link) => link.itemId),
         sessionId: session?.id ?? null,
         sessionTitle: session?.title ?? null,
-        context: batch?.context ?? null,
+        context: batch ? ownerContext(batch) : null,
       };
     });
     return filter.unassigned ? views.filter((view) => view.itemIds.length === 0) : views;

@@ -9,9 +9,10 @@ import { SearchFilter } from "@/components/SearchFilter";
 import { BarcodeModal } from "@/components/BarcodeModal";
 import { ExportModal } from "@/components/ExportModal";
 import { BatchCaptureDialog } from "@/components/BatchCaptureDialog";
+import { GroupInventoryDialog } from "@/components/GroupInventoryDialog";
 import { PhotoTray } from "@/components/PhotoTray";
 import { Button } from "@/components/ui/button";
-import { Upload, Download, Loader2, Camera, Package, Zap, LogOut, Archive, Images } from "lucide-react";
+import { Boxes, Upload, Download, Loader2, Camera, Package, Zap, LogOut, Archive, Images } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
 import { queryClient, apiErrorMessage, apiRequest } from "@/lib/queryClient";
@@ -22,6 +23,7 @@ export default function Home() {
   const [selectedItem, setSelectedItem] = useState<InventoryItem | null>(null);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showBatchCapture, setShowBatchCapture] = useState(false);
+  const [showGroupInventory, setShowGroupInventory] = useState(false);
   const [isBackupDownloading, setIsBackupDownloading] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [quickCapture, setQuickCapture] = useState(() => {
@@ -148,7 +150,7 @@ export default function Home() {
       toast({ title: "Value Estimate Updated", description });
     },
     onError: (error) => {
-      const notIdentified = error instanceof Error && error.message.startsWith("409");
+      const notIdentified = error instanceof Error && error.message.includes("NOT_IDENTIFIED");
       toast({
         title: "Estimate Failed",
         description: notIdentified
@@ -373,10 +375,10 @@ export default function Home() {
     <div className="min-h-screen bg-background">
       <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur">
         <div className="container mx-auto px-4 h-16 flex items-center justify-between">
-          <h1 className="text-2xl font-semibold" data-testid="text-app-title">MyInventory AI</h1>
-          <div className="flex items-center gap-3">
+          <h1 className="min-w-0 truncate text-lg font-semibold sm:text-2xl" data-testid="text-app-title">MyInventory AI</h1>
+          <div className="flex shrink-0 items-center gap-1 sm:gap-3">
             {/* Quick Capture Toggle */}
-            <div className="flex items-center gap-2 mr-2">
+            <div className="flex items-center gap-1 sm:gap-2 sm:mr-2">
               <Switch
                 id="quick-capture"
                 checked={quickCapture}
@@ -412,14 +414,15 @@ export default function Home() {
             <Button
               onClick={() => setShowBatchCapture(true)}
               variant="outline"
+              className="px-3"
               data-testid="button-batch-capture"
             >
               <Images className="w-4 h-4 sm:mr-2" />
               <span className="hidden sm:inline">Batch capture</span>
             </Button>
-            <Button onClick={() => setShowCapture(true)} data-testid="button-add-item">
+            <Button className="px-3 sm:px-4" onClick={() => setShowCapture(true)} data-testid="button-add-item">
               <Camera className="w-4 h-4 mr-2" />
-              Add Item
+              Add<span className="hidden sm:inline">&nbsp;Item</span>
             </Button>
             <Button
               onClick={() => logoutMutation.mutate()}
@@ -436,6 +439,16 @@ export default function Home() {
 
       <main className="container mx-auto px-4 py-8 space-y-8">
         <Dashboard items={items} />
+
+        <Button
+          variant="outline"
+          className="h-12 w-full sm:w-auto"
+          onClick={() => setShowGroupInventory(true)}
+          data-testid="button-group-inventory"
+        >
+          <Boxes className="w-5 h-5 mr-2" />
+          Inventory a group of things
+        </Button>
 
         <PhotoTray />
 
@@ -548,6 +561,8 @@ export default function Home() {
         isOpen={!!selectedItem}
         onClose={() => setSelectedItem(null)}
       />
+
+      <GroupInventoryDialog open={showGroupInventory} onOpenChange={setShowGroupInventory} />
 
       <BatchCaptureDialog open={showBatchCapture} onOpenChange={setShowBatchCapture} />
 

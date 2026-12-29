@@ -81,7 +81,8 @@ export function buildVisionRequest(
   model: string,
   imageUrls: string[],
   prompt: string,
-  reasoningEffort: AIReasoningEffort
+  reasoningEffort: AIReasoningEffort,
+  maxOutputTokens = 2_000
 ): ChatParams {
   const isGpt6 = SUPPORTED_MODELS[model] === "gpt-6";
   const reasons = isGpt6 && reasoningEffort !== "none";
@@ -104,7 +105,7 @@ export function buildVisionRequest(
     ],
     response_format: { type: "json_object" },
     // Reasoning tokens count toward the limit; OpenAI suggests reserving 25,000
-    max_completion_tokens: reasons ? 25_000 : 2_000,
+    max_completion_tokens: reasons ? 25_000 : maxOutputTokens,
     // The installed SDK's types predate "none"; the value is sent unchanged
     ...(isGpt6 ? { reasoning_effort: reasoningEffort as ChatParams["reasoning_effort"] } : {}),
     ...(reasons ? {} : { temperature: 0 }),

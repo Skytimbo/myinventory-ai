@@ -16,11 +16,13 @@ import { timingSafeEqual } from "crypto";
 import type { AppServices } from "./services";
 import multer from "multer";
 import { z } from "zod";
+import { GroupInventoryError } from "./groupInventoryService";
+import { GroupPhotosError } from "./itemService";
 import { InvalidPhotoError, SessionNotFoundError } from "./photoService";
 import { wrap, ApiError } from "./errors";
 import { validateUploadedFile } from "./fileValidation";
 import { logAIError, publicAIReason } from "./aiErrors";
-import { openAIHealthCheck } from "./analyzer";
+import { MAX_GROUP_ITEMS, openAIHealthCheck } from "./analyzer";
 import { getOpenAIEnvHealth } from "./health/openaiHealth";
 import {
   BackupIntegrityError,
@@ -88,6 +90,43 @@ const createFromPhotosBody = z.object({
   identify: z.boolean().optional(),
 });
 
+const confirmGroupBody = z
+  .object({
+    items: z
+      .array(
+        z
+          .object({
+            proposalId: z.string().max(10),
+            name: z.string().trim().min(1).max(120),
+            description: z.string().trim().max(1000),
+            category: z.string().trim().min(1).max(60),
+            contents: z.array(z.string().trim().min(1).max(80)).max(30),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(MAX_GROUP_ITEMS),
+  })
+  .strict();
+
+const GROUP_ERROR_STATUS: Record<GroupInventoryError["code"], number> = {
+  NOT_FOUND: 404,
+  PHOTO_COUNT: 400,
+  UNKNOWN_PROPOSAL: 400,
+  NOT_ANALYZED: 409,
+  ALREADY_CONFIRMED: 409,
+};
+
+function groupError(err: unknown): unknown {
+  return err instanceof GroupInventoryError ? new ApiError(GROUP_ERROR_STATUS[err.code], err.code, err.message) : err;
+}
+
+const batchIdParam = (req: Request): string => {
+  const id = z.string().uuid().safeParse(req.params.id);
+  if (!id.success) throw new ApiError(404, "NOT_FOUND", "Photo group not found");
+  return id.data;
+};
+
 /** The known cause of an AI failure as a sentence prefix, or an empty string */
 const withReason = (err: unknown): string => {
   const reason = publicAIReason(err);
@@ -98,7 +137,7 @@ export async function registerRoutes(
   app: Express,
   services: AppServices
 ): Promise<Server> {
-  const { itemService, objectStorage, photoService, storage } = services;
+  const { groupInventoryService, itemService, objectStorage, photoService, storage } = services;
   const auth = createAuthMiddleware();
   const loginRateLimit = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -331,6 +370,9 @@ export async function registerRoutes(
       if (err.message === "Item not found") {
         throw new ApiError(404, "NOT_FOUND", "Item not found");
       }
+      if (err instanceof GroupPhotosError) {
+        throw new ApiError(409, "GROUP_PHOTOS", err.message);
+      }
       logAIError("Identify failed:", err);
       throw new ApiError(
         502,
@@ -400,6 +442,61 @@ export async function registerRoutes(
     })
   );
 
+  // ============================================================
+  // Group inventory: several items from one batch of up to four photos
+  // ============================================================
+
+  // GET /api/capture-batches/:id/group - photos, proposal, and saved items. Never calls AI.
+  app.get(
+    "/api/capture-batches/:id/group",
+    wrap(async (req, res) => {
+      const batchId = batchIdParam(req);
+      try {
+        res.json(await groupInventoryService.getGroup(batchId));
+      } catch (err) {
+        throw groupError(err);
+      }
+    })
+  );
+
+  // POST /api/capture-batches/:id/group-proposal - propose distinct items. Creates none.
+  app.post(
+    "/api/capture-batches/:id/group-proposal",
+    aiRateLimit,
+    wrap(async (req, res) => {
+      const batchId = batchIdParam(req);
+      try {
+        res.json(await groupInventoryService.propose(batchId));
+      } catch (err) {
+        if (err instanceof GroupInventoryError) throw groupError(err);
+        logAIError("Group identification failed:", err);
+        throw new ApiError(
+          502,
+          "GROUP_IDENTIFY_FAILED",
+          `Could not list the items. ${withReason(err)}Your photos are saved.`
+        );
+      }
+    })
+  );
+
+  // POST /api/capture-batches/:id/group-items - create the items the owner confirmed
+  app.post(
+    "/api/capture-batches/:id/group-items",
+    wrap(async (req, res) => {
+      const batchId = batchIdParam(req);
+      const body = confirmGroupBody.safeParse(req.body ?? {});
+      if (!body.success) {
+        throw new ApiError(400, "INVALID_REQUEST", "Every item needs a name and a category.");
+      }
+      try {
+        const result = await groupInventoryService.confirm(batchId, body.data.items);
+        res.status(result.alreadySaved ? 200 : 201).json(result);
+      } catch (err) {
+        throw groupError(err);
+      }
+    })
+  );
+
   // GET /api/photos?unassigned=true - photo evidence with context and links
   app.get(
     "/api/photos",
@@ -464,6 +561,9 @@ export async function registerRoutes(
       } catch (err: any) {
         if (err.message === "Item not found") {
           throw new ApiError(404, "NOT_FOUND", "Item not found");
+        }
+        if (err instanceof GroupPhotosError) {
+          throw new ApiError(409, "GROUP_PHOTOS", err.message);
         }
         if (err.message === "Item not identified") {
           throw new ApiError(409, "NOT_IDENTIFIED", "Identify the item before estimating its value.");

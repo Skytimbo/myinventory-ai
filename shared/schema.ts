@@ -40,6 +40,28 @@ export const identificationSchema = z
       })
       .partial()
       .optional(),
+    // Only on items created by confirming a group-inventory list
+    group: z
+      .object({
+        batchId: z.string(),
+        proposalId: z.string(),
+        /** Fingerprint of the confirmed list; repeating the same save is harmless */
+        confirmationId: z.string(),
+        /** Supporting photos, clearest first */
+        photoIds: z.array(z.string()),
+        /** What the AI proposed, before any correction */
+        observed: z.object({
+          name: z.string(),
+          description: z.string(),
+          category: z.string(),
+          position: z.string().nullable(),
+          components: z.array(z.string()),
+          partiallyVisible: z.boolean(),
+        }),
+        /** What the owner stated when confirming */
+        confirmed: z.object({ contents: z.array(z.string()), confirmedAt: z.string() }),
+      })
+      .optional(),
   })
   .nullable();
 
@@ -148,6 +170,41 @@ export interface BatchContext {
   purpose?: string;
 }
 
+/** One distinct object the AI proposes from a group of photos. Nothing here is confirmed. */
+export interface GroupProposalItem {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  tags: string[];
+  confidence: number;
+  notes: string | null;
+  alternatives: string[];
+  /** Where it is in the photos, to tell similar objects apart */
+  position: string | null;
+  /** Photos that show it, clearest first */
+  photoIds: string[];
+  partiallyVisible: boolean;
+  /** Associated parts seen with it, e.g. a charger with a drill */
+  components: string[];
+  /** Ids of other proposals that may be this same physical object */
+  possiblySameAs: string[];
+}
+
+export interface GroupProposal {
+  items: GroupProposalItem[];
+  notes: string | null;
+  model: string;
+  promptVersion: string;
+  analyzedAt: string;
+}
+
+/**
+ * The batch's JSON column: the owner's context, plus the AI's proposal under
+ * its own key. The proposal is an observation and is never shown as context.
+ */
+export type StoredBatchContext = BatchContext & { groupProposal?: GroupProposal };
+
 export const PHOTO_SOURCES = ["batch_upload", "item_upload", "legacy_registration"] as const;
 export type PhotoSource = (typeof PHOTO_SOURCES)[number];
 
@@ -161,7 +218,7 @@ export const captureSessions = pgTable("capture_sessions", {
 export const captureBatches = pgTable("capture_batches", {
   id: uuid("id").defaultRandom().primaryKey(),
   sessionId: uuid("session_id").notNull().references(() => captureSessions.id),
-  context: jsonb("context").$type<BatchContext>().notNull().default(sql`'{}'::jsonb`),
+  context: jsonb("context").$type<StoredBatchContext>().notNull().default(sql`'{}'::jsonb`),
   createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
 });
 
@@ -204,5 +261,7 @@ export const insertInventoryItemSchema = createInsertSchema(inventoryItems, {
   createdAt: true,
 });
 
+/** An item whose id is chosen by the server, so a repeated insert is rejected */
+export type InsertInventoryItemWithId = InsertInventoryItem & { id: string };
 export type InsertInventoryItem = z.infer<typeof insertInventoryItemSchema>;
 export type InventoryItem = typeof inventoryItems.$inferSelect;

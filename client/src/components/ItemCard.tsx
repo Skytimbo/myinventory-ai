@@ -75,6 +75,8 @@ export function ItemCard({
   const isUnidentified = identificationStatus === "unidentified";
   const uncertainty = item.identification?.uncertainty;
   const aiBusy = Boolean(isIdentifying || isEstimating);
+  // Its photos show several things, which Identify and Estimate Value can't handle
+  const fromGroup = Boolean(item.identification?.group);
 
   const handleIdentifyClick = () => {
     // Re-identifying replaces name, description, category, and tags
@@ -308,7 +310,12 @@ export function ItemCard({
             Looks right — confirm
           </Button>
         )}
-        {onIdentify && (
+        {fromGroup && (
+          <p className="w-full text-xs text-muted-foreground" data-testid={`text-from-group-${item.id}`}>
+            From group photos. AI identification and valuation aren't available for these yet.
+          </p>
+        )}
+        {onIdentify && !fromGroup && (
           <Button
             variant={isUnidentified ? "default" : "outline"}
             size="sm"
@@ -325,7 +332,7 @@ export function ItemCard({
             {isUnidentified ? "Identify" : "Re-identify"}
           </Button>
         )}
-        {onEstimateValue && (
+        {onEstimateValue && !fromGroup && (
           <Button
             variant="outline"
             size="sm"

@@ -275,7 +275,7 @@ describe("OpenAIAnalyzer.identify", () => {
   });
 
   it("exposes capabilities", () => {
-    expect(analyzer.capabilities.supportsMultiItem).toBe(false);
+    expect(analyzer.capabilities.supportsMultiItem).toBe(true);
     expect(analyzer.capabilities.maxImageSize).toBe(20 * 1024 * 1024);
   });
 });
@@ -370,7 +370,7 @@ describe("MockAnalyzer", () => {
 
   it("exposes capabilities", () => {
     const mock = new MockAnalyzer();
-    expect(mock.capabilities.supportsMultiItem).toBe(false);
+    expect(mock.capabilities.supportsMultiItem).toBe(true);
   });
 });
 
