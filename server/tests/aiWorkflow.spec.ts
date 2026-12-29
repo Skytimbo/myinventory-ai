@@ -9,11 +9,12 @@ import { DatabaseStorage, type IStorage } from "../storage";
 /**
  * Identification by one model followed by valuation by another, through the
  * real SDK, analyzer, and ItemService. OpenAI is a stubbed fetch, so nothing is
- * sent. Also runs against PostgreSQL when DATABASE_URL_TEST is set, as in CI;
- * DatabaseStorage refuses a non-local database outside production.
+ * sent. Also runs against PostgreSQL on this machine when DATABASE_URL_TEST is
+ * set. Not in CI: its PostgreSQL runs in a container, whose address
+ * DatabaseStorage correctly refuses as non-local.
  */
 
-const databaseUrl = process.env.DATABASE_URL_TEST;
+const databaseUrl = process.env.CI ? undefined : process.env.DATABASE_URL_TEST;
 
 type Reply = { status?: number; body: object };
 

@@ -26,7 +26,7 @@ With fake AI responses and a temporary local PostgreSQL, no paid calls:
 
 - Server 372, client 66, and Playwright 15 tests pass, as do the type check and build.
 - In a real browser: upload, Terra identification, Luna estimate, user edit, re-identification that keeps the edit, a billing failure, and a restart. Changing `AI_*` settings switched both models, and an invalid model stopped start-up.
-- `server/tests/aiWorkflow.spec.ts` keeps the server part of this in CI, including PostgreSQL.
+- `server/tests/aiWorkflow.spec.ts` keeps the server part of this in CI, using in-memory storage. The PostgreSQL version runs only locally, because the app's database guard refuses CI's containerized server.
 
 Not tested: real Terra output passed to real Luna. The production check below covers it.
 
