@@ -13,6 +13,7 @@ import session from "express-session";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { extractTarGz, readJsonFile, type BackupManifest } from "../../scripts/backup-utils";
+import { DEFAULT_MODEL_CONFIG } from "../aiModels";
 import { verifyBackupArchive } from "../../scripts/restore-verify-archive";
 import { ApiError } from "../errors";
 import { registerRoutes } from "../routes";
@@ -321,6 +322,7 @@ function createTestConfig(): AppConfig {
     port: 0,
     localStorageDir: path.join(os.tmpdir(), "myinventory-test-uploads"),
     analyzerProvider: "mock",
+    aiModels: DEFAULT_MODEL_CONFIG,
   };
 }
 

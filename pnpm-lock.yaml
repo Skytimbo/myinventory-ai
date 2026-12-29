@@ -294,6 +294,9 @@ importers:
       '@types/passport-local':
         specifier: ^1.0.38
         version: 1.0.38
+      '@types/pg':
+        specifier: ^8.15.6
+        version: 8.15.6
       '@types/qrcode-terminal':
         specifier: ^0.12.2
         version: 0.12.2

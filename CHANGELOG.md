@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search Debouncing**: Implemented 300ms debouncing on search input to reduce redundant queries and improve responsiveness
 
 ### Changed
+- **AI Models**: GPT-6.1 Terra (identification) and GPT-6 Luna (valuation) replace the retiring GPT-4o models; models are configurable, with an optional identification fallback that is off by default
+- **AI Errors**: Billing, model access, credential, and rate-limit failures now show a specific message and log one sanitized line
 - **API Error Handling**: Standardized backend error responses with consistent `{error, code}` format
 - **Error Middleware**: Added production-grade error handling with ApiError class and wrap() helper for async routes
 - **Environment-Aware Errors**: Error details now hidden in production, exposed in development for debugging

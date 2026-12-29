@@ -96,7 +96,7 @@ describe("OpenAIAnalyzer.estimateValue", () => {
     analyzer = new OpenAIAnalyzer(cheapClient as never, premiumClient as never);
   });
 
-  it("uses the premium model with a marketability-first, no-claimed-evidence prompt", async () => {
+  it("uses only the valuation model with a marketability-first, no-claimed-evidence prompt", async () => {
     premiumClient.chat.completions.create.mockResolvedValue(makeAIResponse(nonmarketable()));
 
     const result = await analyzer.estimateValue({
@@ -108,13 +108,13 @@ describe("OpenAIAnalyzer.estimateValue", () => {
     expect(cheapClient.chat.completions.create).not.toHaveBeenCalled();
     const args = premiumClient.chat.completions.create.mock.calls[0][0];
     const prompt = args.messages[0].content.find((part: { type: string }) => part.type === "text").text;
-    expect(args.model).toBe("gpt-4o");
+    expect(args.model).toBe("gpt-6-luna");
     expect(prompt).toContain("Salt-glazed stoneware crock");
     expect(prompt).toContain("Maker's mark not visible");
     expect(prompt.indexOf("Marketability")).toBeLessThan(prompt.indexOf('"estimated"'));
     expect(prompt).toContain("You have NOT looked up any listings");
     expect(prompt).toContain("Never use 0 to mean unknown");
-    expect(result).toMatchObject({ model: "gpt-4o", promptVersion: "valuation-v4" });
+    expect(result).toMatchObject({ model: "gpt-6-luna", promptVersion: "valuation-v4" });
   });
 
   describe("valuation prompt rules (2026-10-24 production observations)", () => {

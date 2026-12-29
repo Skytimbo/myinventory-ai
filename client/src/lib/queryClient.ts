@@ -7,6 +7,17 @@ async function throwIfResNotOk(res: Response) {
   }
 }
 
+/** The server's own message from an apiRequest error, or the fallback */
+export function apiErrorMessage(error: unknown, fallback: string): string {
+  const body = error instanceof Error ? error.message.replace(/^\d{3}: /, "") : "";
+  try {
+    const message: unknown = JSON.parse(body)?.error;
+    return typeof message === "string" && message ? message : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function apiRequest(
   method: string,
   url: string,

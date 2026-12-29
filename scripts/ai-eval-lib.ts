@@ -5,17 +5,16 @@ import { fileURLToPath } from "url";
 import OpenAI from "openai";
 import {
   confidenceToUncertainty,
-  IDENTIFY_MODEL_CHEAP,
-  IDENTIFY_MODEL_PREMIUM,
   IDENTIFY_PROMPT_VERSION,
   MockAnalyzer,
   OpenAIAnalyzer,
-  VALUATION_MODEL,
   VALUATION_PROMPT_VERSION,
   type IAnalyzer,
   type IdentificationResult,
   type ValuationResult,
 } from "../server/analyzer";
+import { classifyAIError } from "../server/aiErrors";
+import { DEFAULT_MODEL_CONFIG, type AIModelConfig } from "../server/aiModels";
 
 /**
  * Real-photo Identify / Estimate Value evaluation (see scripts/ai-eval.ts).
@@ -31,7 +30,7 @@ import {
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DEFAULT_OUT_DIR = "ai-eval-results";
-export const EVAL_FORMAT_VERSION = 1;
+export const EVAL_FORMAT_VERSION = 2;
 
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
 const VALUATION_STATUSES = new Set(["estimated", "nonmarketable", "insufficient_information"]);
@@ -45,13 +44,15 @@ export interface EvalArgs {
   outDir: string | null;
   mock: boolean;
   identifyOnly: boolean;
+  /** Stop before a request that could take the run past this many USD */
+  maxCostUsd: number | null;
 }
 
 export const USAGE =
-  "Usage: pnpm ai:eval <photos-dir> [--out [dir]] [--identify-only] [--mock]";
+  "Usage: pnpm ai:eval <photos-dir> [--out [dir]] [--identify-only] [--mock] [--max-cost=USD]";
 
 export function parseArgs(argv: string[]): EvalArgs {
-  const args: EvalArgs = { photosDir: "", outDir: null, mock: false, identifyOnly: false };
+  const args: EvalArgs = { photosDir: "", outDir: null, mock: false, identifyOnly: false, maxCostUsd: null };
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -69,6 +70,12 @@ export function parseArgs(argv: string[]): EvalArgs {
       }
     } else if (arg.startsWith("--out=")) {
       args.outDir = arg.slice("--out=".length) || DEFAULT_OUT_DIR;
+    } else if (arg.startsWith("--max-cost=")) {
+      const value = Number(arg.slice("--max-cost=".length));
+      if (!Number.isFinite(value) || value <= 0) {
+        throw new Error(`--max-cost must be a positive number. ${USAGE}`);
+      }
+      args.maxCostUsd = value;
     } else if (arg.startsWith("--")) {
       throw new Error(`Unknown option ${arg}. ${USAGE}`);
     } else if (!args.photosDir) {
@@ -207,6 +214,8 @@ export interface RecordedCall {
     model: unknown;
     temperature: unknown;
     seed: unknown;
+    reasoningEffort: unknown;
+    maxCompletionTokens: unknown;
     content: unknown[];
   };
   response?: unknown;
@@ -218,9 +227,24 @@ export interface SerializedError {
   message: string;
   status?: number;
   code?: string;
+  kind?: string;
 }
 
 type ChatClient = Pick<OpenAI, "chat">;
+
+interface Recorder {
+  action: EvalAction;
+  calls: RecordedCall[];
+  maxCostUsd?: number | null;
+}
+
+/** Thrown instead of sending a request that could exceed --max-cost */
+export class BudgetError extends Error {
+  constructor() {
+    super("Stopped: the next request could exceed the cost limit");
+    this.name = "BudgetError";
+  }
+}
 
 /**
  * Wrap a client so every chat completion is recorded under the current action.
@@ -229,12 +253,18 @@ type ChatClient = Pick<OpenAI, "chat">;
 export function createRecordingClient(
   client: ChatClient,
   label: RecordedCall["client"],
-  recorder: { action: EvalAction; calls: RecordedCall[] }
+  recorder: Recorder
 ): ChatClient {
   const create = client.chat.completions.create.bind(client.chat.completions);
   const recordingCreate = async (params: Parameters<typeof create>[0], ...rest: unknown[]) => {
     const startedAt = new Date().toISOString();
     const request = summarizeRequest(params as unknown as Record<string, unknown>);
+    if (recorder.maxCostUsd) {
+      const spent = recorder.calls.reduce((sum, call) => sum + chargeOrCeiling(call), 0);
+      if (spent + callCeiling(request.model) > recorder.maxCostUsd) {
+        throw new BudgetError();
+      }
+    }
     try {
       const response = await (create as (...args: unknown[]) => Promise<unknown>)(params, ...rest);
       recorder.calls.push({
@@ -274,6 +304,8 @@ function summarizeRequest(params: Record<string, unknown>): RecordedCall["reques
     model: params.model,
     temperature: params.temperature,
     seed: params.seed,
+    reasoningEffort: params.reasoning_effort,
+    maxCompletionTokens: params.max_completion_tokens,
     content: content.map((part: { type?: string; image_url?: { url?: string } }) => {
       if (part?.type !== "image_url" || typeof part.image_url?.url !== "string") {
         return part;
@@ -298,6 +330,7 @@ export function serializeError(error: unknown): SerializedError {
       message: error.message,
       ...(typeof withStatus.status === "number" ? { status: withStatus.status } : {}),
       ...(typeof withStatus.code === "string" ? { code: withStatus.code } : {}),
+      ...(classifyAIError(error) !== "other" ? { kind: classifyAIError(error) } : {}),
     };
   }
   return { name: "Error", message: String(error) };
@@ -339,11 +372,12 @@ export interface EvalRun {
   mode: "openai" | "mock";
   identifyOnly: boolean;
   config: Record<string, unknown>;
-  models: { identifyCheap: string; identifyPremium: string; valuation: string };
+  models: AIModelConfig;
   promptVersions: { identify: string; valuation: string };
   abortedReason: string | null;
   items: ItemResult[];
   summary: { items: number; failures: number; mismatches: number; skipped: number };
+  usage: ModelUsage[];
 }
 
 export interface RunEvaluationOptions {
@@ -352,16 +386,20 @@ export interface RunEvaluationOptions {
   /** Real OpenAI clients (or test doubles). Omit to use MockAnalyzer. */
   clients?: { cheap: ChatClient; premium: ChatClient };
   config?: OpenAIEvalConfig | null;
+  models?: AIModelConfig;
+  maxCostUsd?: number | null;
   log?: (line: string) => void;
 }
 
 export async function runEvaluation(options: RunEvaluationOptions): Promise<EvalRun> {
   const log = options.log ?? (() => undefined);
-  const recorder: { action: EvalAction; calls: RecordedCall[] } = { action: "identify", calls: [] };
+  const models = options.models ?? DEFAULT_MODEL_CONFIG;
+  const recorder: Recorder = { action: "identify", calls: [], maxCostUsd: options.maxCostUsd };
   const analyzer: IAnalyzer = options.clients
     ? new OpenAIAnalyzer(
         createRecordingClient(options.clients.cheap, "cheap", recorder) as OpenAI,
-        createRecordingClient(options.clients.premium, "premium", recorder) as OpenAI
+        createRecordingClient(options.clients.premium, "premium", recorder) as OpenAI,
+        models
       )
     : new MockAnalyzer();
 
@@ -373,15 +411,12 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
     mode: options.clients ? "openai" : "mock",
     identifyOnly: Boolean(options.identifyOnly),
     config: describeConfig(options.config ?? null),
-    models: {
-      identifyCheap: IDENTIFY_MODEL_CHEAP,
-      identifyPremium: IDENTIFY_MODEL_PREMIUM,
-      valuation: VALUATION_MODEL,
-    },
+    models,
     promptVersions: { identify: IDENTIFY_PROMPT_VERSION, valuation: VALUATION_PROMPT_VERSION },
     abortedReason: null,
     items: [],
     summary: { items: 0, failures: 0, mismatches: 0, skipped: 0 },
+    usage: [],
   };
 
   for (const itemId of await listItemDirectories(options.photosDir)) {
@@ -458,6 +493,12 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
     if (authFailure) {
       run.abortedReason = "OpenAI rejected the credentials; remaining items were not attempted";
       log(`  ${run.abortedReason}.`);
+    } else if (failedError?.name === "BudgetError") {
+      run.abortedReason = "the cost limit was reached; remaining items were not attempted";
+      log(`  ${run.abortedReason}.`);
+    } else if (failedError?.kind === "billing") {
+      run.abortedReason = "OpenAI reported a billing or spending limit; remaining items were not attempted";
+      log(`  ${run.abortedReason}.`);
     }
   }
 
@@ -468,7 +509,118 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
     mismatches: run.items.filter((item) => item.match === false).length,
     skipped: run.items.filter((item) => item.skipped).length,
   };
+  run.usage = summarizeUsage(recorder.calls);
   return run;
+}
+
+interface Price {
+  input: number;
+  cached: number;
+  cacheWrite: number;
+  output: number;
+  /** Generous USD ceiling for one single-photo call without reasoning, used by --max-cost */
+  callCeiling: number;
+}
+
+/**
+ * USD per million tokens (standard, short context), from OpenAI's pricing page
+ * on 2026-12-28. GPT-4o has no separate cache-write price.
+ */
+const PRICES: Record<string, Price> = {
+  "gpt-6-luna": { input: 0.1, cached: 0.01, cacheWrite: 0.125, output: 0.5, callCeiling: 0.003 },
+  "gpt-6.1-terra": { input: 1, cached: 0.05, cacheWrite: 1.25, output: 5, callCeiling: 0.02 },
+  "gpt-4o": { input: 2.5, cached: 1.25, cacheWrite: 2.5, output: 10, callCeiling: 0.03 },
+  "gpt-4o-mini": { input: 0.15, cached: 0.075, cacheWrite: 0.15, output: 0.6, callCeiling: 0.01 },
+};
+
+function callCeiling(model: unknown): number {
+  return PRICES[String(model)]?.callCeiling ?? Infinity;
+}
+
+type Usage = OpenAI.CompletionUsage & {
+  // Missing from the installed SDK's types
+  prompt_tokens_details?: { cache_write_tokens?: number };
+};
+
+function usageOf(call: RecordedCall): Usage | undefined {
+  return (call.response as { usage?: Usage } | undefined)?.usage;
+}
+
+/** Estimated charge for a completed call, or null when usage or price is unknown */
+function callCost(call: RecordedCall): number | null {
+  const usage = usageOf(call);
+  const price = PRICES[String(call.request.model)];
+  if (!usage || !price) {
+    return null;
+  }
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
+  const written = usage.prompt_tokens_details?.cache_write_tokens ?? 0;
+  return (
+    ((usage.prompt_tokens - cached - written) * price.input +
+      cached * price.cached +
+      written * price.cacheWrite +
+      usage.completion_tokens * price.output) /
+    1_000_000
+  );
+}
+
+/** For the cost limit: rejected requests are free; anything unknown counts at the ceiling */
+function chargeOrCeiling(call: RecordedCall): number {
+  if (call.error?.status) {
+    return 0;
+  }
+  return callCost(call) ?? callCeiling(call.request.model);
+}
+
+export interface ModelUsage {
+  action: EvalAction;
+  model: string;
+  calls: number;
+  failedCalls: number;
+  medianMs: number;
+  maxMs: number;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  /** Estimate from list prices, including cache writes. Null when the model's price is unknown. */
+  costUsd: number | null;
+}
+
+/** Latency, tokens, and estimated cost per action and model */
+export function summarizeUsage(calls: RecordedCall[]): ModelUsage[] {
+  const groups = new Map<string, RecordedCall[]>();
+  for (const call of calls) {
+    const key = `${call.action}|${String(call.request.model)}`;
+    groups.set(key, [...(groups.get(key) ?? []), call]);
+  }
+
+  return Array.from(groups.values(), (group) => {
+    const model = String(group[0].request.model);
+    const usages = group.map(usageOf);
+    const total = (pick: (usage: Usage) => number | undefined) =>
+      usages.reduce((sum, usage) => sum + ((usage && pick(usage)) ?? 0), 0);
+    const times = group
+      .map((call) => Date.parse(call.finishedAt) - Date.parse(call.startedAt))
+      .sort((a, b) => a - b);
+    const middle = Math.floor(times.length / 2);
+
+    return {
+      action: group[0].action,
+      model,
+      calls: group.length,
+      failedCalls: group.filter((call) => call.error).length,
+      medianMs: times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2,
+      maxMs: times[times.length - 1],
+      inputTokens: total((usage) => usage.prompt_tokens),
+      cachedTokens: total((usage) => usage.prompt_tokens_details?.cached_tokens),
+      cacheWriteTokens: total((usage) => usage.prompt_tokens_details?.cache_write_tokens),
+      outputTokens: total((usage) => usage.completion_tokens),
+      reasoningTokens: total((usage) => usage.completion_tokens_details?.reasoning_tokens),
+      costUsd: PRICES[model] ? group.reduce((sum, call) => sum + (callCost(call) ?? 0), 0) : null,
+    };
+  });
 }
 
 async function runAction<T>(

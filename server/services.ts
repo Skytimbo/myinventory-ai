@@ -25,7 +25,7 @@ import type {
 } from "./analyzer";
 import type { IItemService } from "./itemService";
 import { PhotoService } from "./photoService";
-import { openaiCheap, openaiPremium } from "./openai";
+import { loadModelConfig, type AIModelConfig } from "./aiModels";
 import type {
   BatchContext,
   CaptureBatch,
@@ -64,6 +64,9 @@ export interface AppConfig {
 
   /** Analyzer provider: 'openai' | 'mock' */
   analyzerProvider: "openai" | "mock";
+
+  /** OpenAI models for identification and valuation */
+  aiModels: AIModelConfig;
 }
 
 /**
@@ -120,6 +123,7 @@ export function loadAppConfig(): AppConfig {
     port,
     localStorageDir,
     analyzerProvider,
+    aiModels: loadModelConfig(process.env),
   };
 }
 
@@ -146,10 +150,10 @@ export interface AppServices {
   /** Capture evidence: photo ingestion, registration, and listing */
   photoService: PhotoService;
 
-  /** OpenAI client for cheap/fast models (gpt-4o-mini) */
+  /** OpenAI client for first-pass identification */
   openaiCheap: import("openai").default;
 
-  /** OpenAI client for premium models (gpt-4o) */
+  /** OpenAI client for valuation and the optional identification fallback */
   openaiPremium: import("openai").default;
 }
 
@@ -157,8 +161,8 @@ export interface AppServices {
  * Factory function to create the appropriate analyzer based on config
  *
  * @param config - Application configuration with analyzerProvider
- * @param openaiCheap - OpenAI client for cheap models
- * @param openaiPremium - OpenAI client for premium models
+ * @param openaiCheap - OpenAI client for first-pass identification
+ * @param openaiPremium - OpenAI client for valuation and the identification fallback
  * @returns IAnalyzer implementation based on config.analyzerProvider
  */
 async function createAnalyzer(
@@ -174,7 +178,7 @@ async function createAnalyzer(
       return new MockAnalyzer();
     case "openai":
     default:
-      return new OpenAIAnalyzer(openaiCheap, openaiPremium);
+      return new OpenAIAnalyzer(openaiCheap, openaiPremium, config.aiModels);
   }
 }
 
@@ -194,6 +198,7 @@ export async function createProdServices(
   const { DatabaseStorage } = await import("./storage");
   const { ObjectStorageService } = await import("./objectStorage");
   const { ItemService } = await import("./itemService");
+  const { openaiCheap, openaiPremium } = await import("./openai");
 
   // Instantiate services in dependency order
   const storage = await DatabaseStorage.create();
@@ -608,11 +613,11 @@ export class FakeAnalyzer implements IAnalyzer {
  * Services are fast, deterministic, and require no external dependencies.
  * Ideal for unit tests, integration tests, and E2E tests.
  *
- * @param _config - Validated application configuration (reserved for future use)
+ * @param _config - Optional application configuration (reserved for future use)
  * @returns {AppServices} Container with fake service instances
  */
 export async function createTestServices(
-  _config: AppConfig
+  _config?: AppConfig
 ): Promise<AppServices> {
   const { ItemService } = await import("./itemService");
 

@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Upload, Download, Loader2, Camera, Package, Zap, LogOut, Archive, Images } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/hooks/use-toast";
-import { queryClient, apiRequest } from "@/lib/queryClient";
+import { queryClient, apiErrorMessage, apiRequest } from "@/lib/queryClient";
 import { createItemUploadFormData, createItemMultiUploadFormData } from "@/lib/uploadService";
 
 export default function Home() {
@@ -122,10 +122,10 @@ export default function Home() {
             : `Identified as "${item.name}".`,
       });
     },
-    onError: () => {
+    onError: (error) => {
       toast({
         title: "Identification Failed",
-        description: "The item was not changed. Please try again.",
+        description: apiErrorMessage(error, "The item was not changed. Please try again."),
         variant: "destructive",
       });
     },
@@ -153,7 +153,7 @@ export default function Home() {
         title: "Estimate Failed",
         description: notIdentified
           ? "Identify the item before estimating its value."
-          : "Existing data was not changed. Please try again.",
+          : apiErrorMessage(error, "Existing data was not changed. Please try again."),
         variant: "destructive",
       });
     },

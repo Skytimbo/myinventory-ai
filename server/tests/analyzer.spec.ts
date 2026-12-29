@@ -6,6 +6,9 @@ import {
   confidenceToUncertainty,
   stripMonetarySentences,
 } from "../analyzer";
+import { DEFAULT_MODEL_CONFIG } from "../aiModels";
+
+const WITH_FALLBACK = { ...DEFAULT_MODEL_CONFIG, identify: "gpt-6-luna", identifyFallback: "gpt-6.1-terra" };
 
 function createMockClient() {
   return {
@@ -117,7 +120,8 @@ describe("OpenAIAnalyzer.identify", () => {
       expect(result.alternatives).toEqual([]);
     });
 
-    it("escalates an ambiguous antique to the premium model and keeps its uncertainty", async () => {
+    it("escalates an ambiguous antique to a configured fallback and keeps its uncertainty", async () => {
+      analyzer = new OpenAIAnalyzer(cheapClient, premiumClient, WITH_FALLBACK);
       cheapClient.chat.completions.create.mockResolvedValue(
         makeAIResponse({ name: "Old jar", confidence: 0.2 })
       );
@@ -137,25 +141,38 @@ describe("OpenAIAnalyzer.identify", () => {
       const result = await analyzer.identify([imageBuffer]);
 
       expect(result.name).toBe("Salt-glazed stoneware crock");
-      expect(result.model).toBe("gpt-4o");
+      expect(result.model).toBe("gpt-6.1-terra");
       expect(confidenceToUncertainty(result.confidence)).toBe("medium");
       expect(result.notes).toBe("Maker's mark not visible; a photo of the base would help.");
       expect(result.alternatives).toEqual(["Butter churn base", "Water cooler body", "Pickling jar"]);
     });
   });
 
-  it("uses the cheap model when confidence >= 0.4", async () => {
+  it("keeps a low-confidence answer when no fallback is configured (the default)", async () => {
+    cheapClient.chat.completions.create.mockResolvedValue(
+      makeAIResponse({ name: "Old jar", confidence: 0.1 })
+    );
+
+    const result = await analyzer.identify([imageBuffer]);
+
+    expect(result).toMatchObject({ name: "Old jar", confidence: 0.1, model: "gpt-6.1-terra" });
+    expect(premiumClient.chat.completions.create).not.toHaveBeenCalled();
+  });
+
+  it("does not use the fallback when confidence >= 0.4", async () => {
+    analyzer = new OpenAIAnalyzer(cheapClient, premiumClient, WITH_FALLBACK);
     cheapClient.chat.completions.create.mockResolvedValue(
       makeAIResponse({ name: "Laptop", confidence: 0.4 })
     );
 
     const result = await analyzer.identify([imageBuffer]);
 
-    expect(result.model).toBe("gpt-4o-mini");
+    expect(result.model).toBe("gpt-6-luna");
     expect(premiumClient.chat.completions.create).not.toHaveBeenCalled();
   });
 
-  it("defaults confidence to 0.9 for the premium model when missing", async () => {
+  it("defaults confidence to 0.9 for the fallback model when missing", async () => {
+    analyzer = new OpenAIAnalyzer(cheapClient, premiumClient, WITH_FALLBACK);
     cheapClient.chat.completions.create.mockResolvedValue(makeAIResponse({ confidence: 0.1 }));
     premiumClient.chat.completions.create.mockResolvedValue(makeAIResponse({ name: "Vase" }));
 
@@ -206,6 +223,22 @@ describe("OpenAIAnalyzer.identify", () => {
   });
 
   describe("failures", () => {
+    it("rejects a truncated answer even if it has content", async () => {
+      cheapClient.chat.completions.create.mockResolvedValue({
+        choices: [{ finish_reason: "length", message: { content: '{"name":"Dr' } }],
+      });
+
+      await expect(analyzer.identify([imageBuffer])).rejects.toThrow("cut off at the token limit");
+    });
+
+    it("rejects a refusal without repeating it", async () => {
+      cheapClient.chat.completions.create.mockResolvedValue({
+        choices: [{ finish_reason: "stop", message: { content: null, refusal: "I can't" } }],
+      });
+
+      await expect(analyzer.identify([imageBuffer])).rejects.toThrow("AI declined to answer");
+    });
+
     it("throws when AI returns no content", async () => {
       cheapClient.chat.completions.create.mockResolvedValue({
         choices: [{ message: { content: null } }],

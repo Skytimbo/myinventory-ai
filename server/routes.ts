@@ -19,6 +19,7 @@ import { z } from "zod";
 import { InvalidPhotoError, SessionNotFoundError } from "./photoService";
 import { wrap, ApiError } from "./errors";
 import { validateUploadedFile } from "./fileValidation";
+import { logAIError, publicAIReason } from "./aiErrors";
 import { openAIHealthCheck } from "./analyzer";
 import { getOpenAIEnvHealth } from "./health/openaiHealth";
 import {
@@ -86,6 +87,12 @@ const createFromPhotosBody = z.object({
   name: z.string().max(120).optional(),
   identify: z.boolean().optional(),
 });
+
+/** The known cause of an AI failure as a sentence prefix, or an empty string */
+const withReason = (err: unknown): string => {
+  const reason = publicAIReason(err);
+  return reason ? `${reason} ` : "";
+};
 
 export async function registerRoutes(
   app: Express,
@@ -324,11 +331,11 @@ export async function registerRoutes(
       if (err.message === "Item not found") {
         throw new ApiError(404, "NOT_FOUND", "Item not found");
       }
-      console.error("Identify failed:", err);
+      logAIError("Identify failed:", err);
       throw new ApiError(
         502,
         "IDENTIFY_FAILED",
-        "Identification failed. The item was not changed. Please try again."
+        `Identification failed. ${withReason(err)}The item was not changed.`
       );
     }
   });
@@ -461,11 +468,11 @@ export async function registerRoutes(
         if (err.message === "Item not identified") {
           throw new ApiError(409, "NOT_IDENTIFIED", "Identify the item before estimating its value.");
         }
-        console.error("Estimate value failed:", err);
+        logAIError("Estimate value failed:", err);
         throw new ApiError(
           502,
           "VALUATION_FAILED",
-          "Value estimate failed. Existing data was not changed. Please try again."
+          `Value estimate failed. ${withReason(err)}Existing data was not changed.`
         );
       }
     })
