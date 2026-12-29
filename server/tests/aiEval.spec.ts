@@ -290,17 +290,37 @@ describe("runEvaluation", () => {
     });
 
     const [usage] = summarizeUsage([
-      call(1000, { prompt_tokens: 3000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 1000 } }),
+      call(1000, { prompt_tokens: 3000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 1000, cache_write_tokens: 1500 } }),
       call(3000, { prompt_tokens: 3000, completion_tokens: 300, completion_tokens_details: { reasoning_tokens: 100 } }),
       call(9000),
     ]);
 
     expect(usage).toMatchObject({
       calls: 3, failedCalls: 1, medianMs: 3000, maxMs: 9000,
-      inputTokens: 6000, cachedTokens: 1000, outputTokens: 500, reasoningTokens: 100,
+      inputTokens: 6000, cachedTokens: 1000, cacheWriteTokens: 1500, outputTokens: 500, reasoningTokens: 100,
     });
-    // 5000 x $0.10 + 1000 x $0.01 + 500 x $0.50, per million
-    expect(usage.costUsd).toBeCloseTo(0.00076, 8);
+    // 3500 x $0.10 + 1500 x $0.125 + 1000 x $0.01 + 500 x $0.50, per million
+    expect(usage.costUsd).toBeCloseTo(0.0007975, 8);
+  });
+
+  it("stops before a request that could exceed the cost limit", async () => {
+    const photosDir = await makePhotos({ a: null, b: null });
+    const create = vi.fn(async () => ({
+      ...reply(IDENTIFY_ROCK),
+      usage: { prompt_tokens: 0, completion_tokens: 4000 }, // $0.002
+    }));
+    const client = { chat: { completions: { create } } } as never;
+
+    const run = await runEvaluation({
+      photosDir,
+      identifyOnly: true,
+      clients: { cheap: client, premium: client },
+      maxCostUsd: 0.004, // the first call fits its $0.003 ceiling; the second would not
+    });
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(run.items[1].identify?.error?.name).toBe("BudgetError");
+    expect(run.abortedReason).toContain("cost limit");
   });
 
   it("stops after invalid credentials and never attempts valuation", async () => {

@@ -191,6 +191,8 @@ pnpm ai:eval ai-eval-photos --out           # real calls: roughly 2-3 per item
 pnpm ai:eval ai-eval-photos --identify-only --out   # Identify only, no valuation
 ```
 
+Add `--max-cost=0.25` to stop before any request that could take the run past that many US dollars. Charges are estimated from list prices, including cache writes; requests are not retried.
+
 `--out` with no directory writes to `ai-eval-results/run-<timestamp>/results.json`. Each run gets a new directory; earlier runs are never overwritten. The file records:
 
 - the run: timestamps, mode, model names, prompt/contract versions (currently `identify-v3`, `valuation-v4`), and a credential-free description of the configuration;
