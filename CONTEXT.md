@@ -7,7 +7,7 @@ format_spec: v1-phase1-yaml-front-matter-sections-0-15
 source_commit: "683dd31d18875a9cf9620678bd89f315c4ac7002"
 machine_readable_index: ".context_audit/doc_inventory.csv"
 verification:
-  sha256_of_this_file: "3472f8a99b0f43828a61d459b577f107fe9aa2d2513fec673cf21aa4cf9f63cc"
+  sha256_of_this_file: "0c91393a228e8beeed14f0e0fa13f7e716bdcbd37cc37c64681616ad5e5d3d3f"
 sources:
   - path: FOUNDATION.md
     role: foundational-architecture
@@ -52,7 +52,7 @@ MyInventory AI is an intelligent inventory management system that leverages AI-p
 - **Frontend:** React 18+ (TypeScript), Vite, Wouter, TanStack Query, shadcn/ui, Tailwind CSS
 - **Backend:** Express (Node.js), TypeScript, Drizzle ORM
 - **Database:** Neon PostgreSQL (serverless)
-- **AI/ML:** OpenAI API (GPT-4o-mini cheap + GPT-4o premium fallback)
+- **AI/ML:** OpenAI API (GPT-6 Luna by default; configurable)
 - **Storage:** Local filesystem (Railway persistent volume in production)
 - **Testing:** Vitest, Playwright (E2E)
 - **Linting:** ESLint 9 + Prettier
@@ -153,7 +153,7 @@ myinventory-ai/
 - Environment-aware error responses (verbose in dev, minimal in prod)
 
 **Key Integrations:**
-- OpenAI API for GPT-4o-mini / GPT-4o Vision image analysis (tiered: cheap first, premium fallback if confidence < 0.4)
+- OpenAI API for GPT-6 Luna vision image analysis (models set in `server/aiModels.ts`; optional fallback if confidence < 0.4, off by default)
 - Local filesystem storage for uploaded images (Railway persistent volume in production)
 - Barcode generation for inventory items
 - PDF/CSV export functionality
@@ -195,7 +195,7 @@ See [FOUNDATION.md](./FOUNDATION.md) for complete guidance, evolution roadmap, i
    - Memory leak fixed (useState → useRef pattern)
 
 2. **AI-Powered Metadata Extraction**
-   - OpenAI GPT-4o-mini / GPT-4o Vision API (tiered analysis)
+   - OpenAI GPT-6 Luna vision API (configurable)
    - Automatic item description generation
    - Resale value estimation with confidence indicators (low/medium/high)
    - Category/tag suggestions
@@ -523,6 +523,7 @@ PORT=5000                                      # Server port (default: 5000)
 LOCAL_STORAGE_DIR=./uploads                    # Image storage dir (default: ./uploads)
 OPENAI_BASE_URL=https://api.openai.com/v1     # Override OpenAI endpoint
 ANALYZER_PROVIDER=openai|mock                  # Use mock to skip AI in development
+AI_IDENTIFY_MODEL=gpt-6-luna                   # Also AI_VALUATION_MODEL, AI_IDENTIFY_FALLBACK_MODEL, AI_REASONING_EFFORT
 CORS_ORIGIN=https://your-domain.com            # Allowed origin in production
 ```
 

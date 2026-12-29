@@ -29,6 +29,7 @@ import {
   type IdentificationResult,
   type ValuationResult,
 } from "./analyzer";
+import { logAIError, publicAIReason } from "./aiErrors";
 import { validateUploadedFile } from "./fileValidation";
 import { PhotoService } from "./photoService";
 import type {
@@ -318,8 +319,8 @@ export class ItemService implements IItemService {
     try {
       return { item: await this.identifyItem(item.id), aiWarning: null };
     } catch (err) {
-      console.error("AI identification failed:", err);
-      return { item, aiWarning: "AI identification unavailable. Use Identify to try again." };
+      logAIError("AI identification failed:", err);
+      return { item, aiWarning: identifyWarning(err) };
     }
   }
 
@@ -478,10 +479,10 @@ export class ItemService implements IItemService {
     try {
       return { result: await this.analyzer.identify(images), aiWarning: null };
     } catch (err) {
-      console.error("AI identification failed:", err);
+      logAIError("AI identification failed:", err);
       return {
         result: null,
-        aiWarning: "AI identification unavailable. Use Identify to try again.",
+        aiWarning: identifyWarning(err),
       };
     }
   }
@@ -498,6 +499,13 @@ export class ItemService implements IItemService {
     return images;
   }
 
+}
+
+/** Warning shown when an item is saved without AI details; also kept as its note */
+function identifyWarning(err: unknown): string {
+  return ["AI identification unavailable.", publicAIReason(err), "Use Identify to try again."]
+    .filter(Boolean)
+    .join(" ");
 }
 
 function identificationToItemFields(result: IdentificationResult) {

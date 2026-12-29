@@ -26,13 +26,13 @@ The model returns a name, description, category, tags, a 0–1 confidence, uncer
 
 - The prompt forbids prices, and the server only reads known identification fields. Sentences that state a price are also stripped from the description and notes.
 - Confidence maps to uncertainty: `low` (≥ 0.75), `medium` (≥ 0.45), `high`.
-- `gpt-4o-mini` runs first. If its confidence is below 0.4, `gpt-4o` runs instead.
+- `gpt-6-luna` runs by default. If a fallback model is configured (none is by default) and confidence is below 0.4, the fallback runs instead. See [Models](#models).
 
 **Re-identifying** replaces name, description, category, and tags (the UI asks for confirmation first). If the item has a valuation, it is kept but marked stale (`staleAt`, `staleReason: "reidentified"`). This happens on every successful re-identification; no AI judgment decides whether the identification "really" changed.
 
 ## Estimate Value
 
-Uses `gpt-4o` with up to four photos and the current identification. The model must assess **marketability first**, then return exactly one outcome:
+Uses `gpt-6-luna` by default, with up to four photos and the current identification. The model must assess **marketability first**, then return exactly one outcome:
 
 | Status | Meaning | Price |
 |---|---|---|
@@ -86,6 +86,31 @@ Because contradictory output is now rejected instead of repaired, expect some Es
 
 Items that are not identified yet (Quick Capture, or AI failed at upload) must be identified first (`409 NOT_IDENTIFIED`). Items identified by the old combined analysis can be estimated directly.
 
+## Models
+
+OpenAI retires `gpt-4o` and `gpt-4o-mini` on 2027-01-14. Models are set by optional environment variables, read once at start-up. An unsupported value stops the app from starting, with a message naming the variable.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AI_IDENTIFY_MODEL` | `gpt-6-luna` | Identification |
+| `AI_VALUATION_MODEL` | `gpt-6-luna` | Valuation |
+| `AI_IDENTIFY_FALLBACK_MODEL` | unset (off) | Retries identifications below 0.4 confidence. `gpt-6.1-terra` is supported, but leave this unset until it has been evaluated. |
+| `AI_REASONING_EFFORT` | `none` | `none`, `low`, `medium`, `high`, or `xhigh`; GPT-6 models only |
+
+`server/aiModels.ts` builds the request, because GPT-6 models accept different parameters from GPT-4o:
+
+- `max_completion_tokens` replaces `max_tokens` and includes reasoning tokens.
+- `temperature: 0` is sent only when reasoning effort is `none`.
+- Images use `detail: "high"`. On GPT-6 models `auto` can mean `original`, which rejects photos over about 30 megapixels.
+
+Prompts, response validation, and prompt versions did not change with the model. The evaluation of Luna against GPT-4o is planned in [AI-MODEL-COMPARISON-PLAN.md](AI-MODEL-COMPARISON-PLAN.md).
+
+### When OpenAI fails
+
+The `502` message (or the warning on a new item) states the known cause: billing or spending limit, model not available, credentials, busy or rate limited, request rejected, or unreachable. The wording is fixed; OpenAI's own text is never shown.
+
+The server log has one JSON line per failure with `kind`, `model`, `status`, `code`, `type`, `param`, `requestId`, and a redacted message. It contains no headers, keys, or photo data. `GET /api/health/openai/live` only lists models, so it can pass while billing or model access is broken.
+
 ## Legacy data
 
 Rows created before migration 0003 may have `estimated_value` / `value_confidence` / `value_rationale` from the old combined analysis. These are kept unchanged and are never written again.
@@ -130,7 +155,7 @@ Automated tests use synthetic, mocked model responses. They prove the server enf
 
 ### What it can and cannot touch
 
-- It reads OpenAI settings from the **shell environment only**: `OPENAI_API_KEY`, `OPENAI_PROJECT_ID` (required for `sk-proj-` keys), and optionally `OPENAI_BASE_URL`. It does **not** load `.env`, so `DATABASE_URL` and other app settings never enter the process.
+- It reads OpenAI settings from the **shell environment only**: `OPENAI_API_KEY`, `OPENAI_PROJECT_ID` (required for `sk-proj-` keys), and optionally `OPENAI_BASE_URL` and the `AI_*` [model settings](#models). It does **not** load `.env`, so `DATABASE_URL` and other app settings never enter the process.
 - It imports only the analyzer and the OpenAI SDK. No database, storage, or migration code is reachable, which `server/tests/aiEval.spec.ts` checks.
 - It reads photos and writes only to `--out`. Inside the repository, `--out` must be under `ai-eval-results/` (gitignored). It may also point outside the repository, but never inside `uploads/` or `LOCAL_STORAGE_DIR`.
 - API keys are redacted from everything it prints or saves, including OpenAI's masked key in `401` errors.
@@ -173,7 +198,9 @@ pnpm ai:eval ai-eval-photos --identify-only --out   # Identify only, no valuatio
 - **Identify** and **Estimate Value** as separate actions, each with timestamps, model, prompt version, parsed result, and error;
 - every raw OpenAI request and response, labelled by action. Image data is replaced by MIME type, size, and hash.
 
-If OpenAI rejects the key (`401`/`403`), the run stops and the remaining items are marked skipped. The command exits with status 1 if any item failed, any result mismatched `expected-status.txt`, or the run stopped early. A rejected valuation (for example a $0 estimate or a status that contradicts marketability) is recorded as an `InvalidValuationError`, with the raw response kept for review.
+The run ends with calls, latency, tokens, and estimated cost per action and model (`usage` in the file).
+
+If OpenAI rejects the key (`401`/`403`) or reports a billing limit, the run stops and the remaining items are marked skipped. The command exits with status 1 if any item failed, any result mismatched `expected-status.txt`, or the run stopped early. A rejected valuation (for example a $0 estimate or a status that contradicts marketability) is recorded as an `InvalidValuationError`, with the raw response kept for review.
 
 Suggested set: an ordinary river rock (`nonmarketable`), a branded power tool (`estimated`), a plain mug (`estimated` or `nonmarketable`), and an antique without visible marks (`insufficient_information`).
 

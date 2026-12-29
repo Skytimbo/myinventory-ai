@@ -7,7 +7,7 @@ AI-powered household inventory management. Photograph items, get automatic metad
 - **Frontend:** React 18 + TypeScript, Vite, shadcn/ui, Tailwind CSS, TanStack Query
 - **Backend:** Express.js + TypeScript, Drizzle ORM
 - **Database:** Neon PostgreSQL (serverless)
-- **AI:** OpenAI GPT-4o-mini (cheap) with GPT-4o fallback
+- **AI:** OpenAI GPT-6 Luna by default ([configurable](docs/AI-IDENTIFY-VALUATION.md#models))
 - **Storage:** Local filesystem (Railway persistent volume in production)
 - **Testing:** Vitest (unit/integration), Playwright (E2E)
 - **CI/CD:** GitHub Actions

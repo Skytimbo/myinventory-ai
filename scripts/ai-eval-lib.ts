@@ -5,17 +5,16 @@ import { fileURLToPath } from "url";
 import OpenAI from "openai";
 import {
   confidenceToUncertainty,
-  IDENTIFY_MODEL_CHEAP,
-  IDENTIFY_MODEL_PREMIUM,
   IDENTIFY_PROMPT_VERSION,
   MockAnalyzer,
   OpenAIAnalyzer,
-  VALUATION_MODEL,
   VALUATION_PROMPT_VERSION,
   type IAnalyzer,
   type IdentificationResult,
   type ValuationResult,
 } from "../server/analyzer";
+import { classifyAIError } from "../server/aiErrors";
+import { DEFAULT_MODEL_CONFIG, type AIModelConfig } from "../server/aiModels";
 
 /**
  * Real-photo Identify / Estimate Value evaluation (see scripts/ai-eval.ts).
@@ -31,7 +30,7 @@ import {
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DEFAULT_OUT_DIR = "ai-eval-results";
-export const EVAL_FORMAT_VERSION = 1;
+export const EVAL_FORMAT_VERSION = 2;
 
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
 const VALUATION_STATUSES = new Set(["estimated", "nonmarketable", "insufficient_information"]);
@@ -207,6 +206,8 @@ export interface RecordedCall {
     model: unknown;
     temperature: unknown;
     seed: unknown;
+    reasoningEffort: unknown;
+    maxCompletionTokens: unknown;
     content: unknown[];
   };
   response?: unknown;
@@ -218,6 +219,7 @@ export interface SerializedError {
   message: string;
   status?: number;
   code?: string;
+  kind?: string;
 }
 
 type ChatClient = Pick<OpenAI, "chat">;
@@ -274,6 +276,8 @@ function summarizeRequest(params: Record<string, unknown>): RecordedCall["reques
     model: params.model,
     temperature: params.temperature,
     seed: params.seed,
+    reasoningEffort: params.reasoning_effort,
+    maxCompletionTokens: params.max_completion_tokens,
     content: content.map((part: { type?: string; image_url?: { url?: string } }) => {
       if (part?.type !== "image_url" || typeof part.image_url?.url !== "string") {
         return part;
@@ -298,6 +302,7 @@ export function serializeError(error: unknown): SerializedError {
       message: error.message,
       ...(typeof withStatus.status === "number" ? { status: withStatus.status } : {}),
       ...(typeof withStatus.code === "string" ? { code: withStatus.code } : {}),
+      ...(classifyAIError(error) !== "other" ? { kind: classifyAIError(error) } : {}),
     };
   }
   return { name: "Error", message: String(error) };
@@ -339,11 +344,12 @@ export interface EvalRun {
   mode: "openai" | "mock";
   identifyOnly: boolean;
   config: Record<string, unknown>;
-  models: { identifyCheap: string; identifyPremium: string; valuation: string };
+  models: AIModelConfig;
   promptVersions: { identify: string; valuation: string };
   abortedReason: string | null;
   items: ItemResult[];
   summary: { items: number; failures: number; mismatches: number; skipped: number };
+  usage: ModelUsage[];
 }
 
 export interface RunEvaluationOptions {
@@ -352,16 +358,19 @@ export interface RunEvaluationOptions {
   /** Real OpenAI clients (or test doubles). Omit to use MockAnalyzer. */
   clients?: { cheap: ChatClient; premium: ChatClient };
   config?: OpenAIEvalConfig | null;
+  models?: AIModelConfig;
   log?: (line: string) => void;
 }
 
 export async function runEvaluation(options: RunEvaluationOptions): Promise<EvalRun> {
   const log = options.log ?? (() => undefined);
+  const models = options.models ?? DEFAULT_MODEL_CONFIG;
   const recorder: { action: EvalAction; calls: RecordedCall[] } = { action: "identify", calls: [] };
   const analyzer: IAnalyzer = options.clients
     ? new OpenAIAnalyzer(
         createRecordingClient(options.clients.cheap, "cheap", recorder) as OpenAI,
-        createRecordingClient(options.clients.premium, "premium", recorder) as OpenAI
+        createRecordingClient(options.clients.premium, "premium", recorder) as OpenAI,
+        models
       )
     : new MockAnalyzer();
 
@@ -373,15 +382,12 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
     mode: options.clients ? "openai" : "mock",
     identifyOnly: Boolean(options.identifyOnly),
     config: describeConfig(options.config ?? null),
-    models: {
-      identifyCheap: IDENTIFY_MODEL_CHEAP,
-      identifyPremium: IDENTIFY_MODEL_PREMIUM,
-      valuation: VALUATION_MODEL,
-    },
+    models,
     promptVersions: { identify: IDENTIFY_PROMPT_VERSION, valuation: VALUATION_PROMPT_VERSION },
     abortedReason: null,
     items: [],
     summary: { items: 0, failures: 0, mismatches: 0, skipped: 0 },
+    usage: [],
   };
 
   for (const itemId of await listItemDirectories(options.photosDir)) {
@@ -458,6 +464,9 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
     if (authFailure) {
       run.abortedReason = "OpenAI rejected the credentials; remaining items were not attempted";
       log(`  ${run.abortedReason}.`);
+    } else if (failedError?.kind === "billing") {
+      run.abortedReason = "OpenAI reported a billing or spending limit; remaining items were not attempted";
+      log(`  ${run.abortedReason}.`);
     }
   }
 
@@ -468,7 +477,76 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
     mismatches: run.items.filter((item) => item.match === false).length,
     skipped: run.items.filter((item) => item.skipped).length,
   };
+  run.usage = summarizeUsage(recorder.calls);
   return run;
+}
+
+/** USD per million tokens (standard, short context), from OpenAI's pricing page on 2026-12-28 */
+const PRICES: Record<string, { input: number; cached: number; output: number }> = {
+  "gpt-6-luna": { input: 0.1, cached: 0.01, output: 0.5 },
+  "gpt-6.1-terra": { input: 1, cached: 0.05, output: 5 },
+  "gpt-4o": { input: 2.5, cached: 1.25, output: 10 },
+  "gpt-4o-mini": { input: 0.15, cached: 0.075, output: 0.6 },
+};
+
+export interface ModelUsage {
+  action: EvalAction;
+  model: string;
+  calls: number;
+  failedCalls: number;
+  medianMs: number;
+  maxMs: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  /** Estimate: ignores cache-write surcharges. Null when the model's price is unknown. */
+  costUsd: number | null;
+}
+
+/** Latency, tokens, and estimated cost per action and model */
+export function summarizeUsage(calls: RecordedCall[]): ModelUsage[] {
+  const groups = new Map<string, RecordedCall[]>();
+  for (const call of calls) {
+    const key = `${call.action}|${String(call.request.model)}`;
+    groups.set(key, [...(groups.get(key) ?? []), call]);
+  }
+
+  return Array.from(groups.values(), (group) => {
+    const model = String(group[0].request.model);
+    const usages = group.map(
+      (call) => (call.response as { usage?: OpenAI.CompletionUsage } | undefined)?.usage
+    );
+    const total = (pick: (usage: OpenAI.CompletionUsage) => number | undefined) =>
+      usages.reduce((sum, usage) => sum + ((usage && pick(usage)) ?? 0), 0);
+    const times = group
+      .map((call) => Date.parse(call.finishedAt) - Date.parse(call.startedAt))
+      .sort((a, b) => a - b);
+    const middle = Math.floor(times.length / 2);
+
+    const inputTokens = total((usage) => usage.prompt_tokens);
+    const cachedTokens = total((usage) => usage.prompt_tokens_details?.cached_tokens);
+    const outputTokens = total((usage) => usage.completion_tokens);
+    const price = PRICES[model];
+    return {
+      action: group[0].action,
+      model,
+      calls: group.length,
+      failedCalls: group.filter((call) => call.error).length,
+      medianMs: times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2,
+      maxMs: times[times.length - 1],
+      inputTokens,
+      cachedTokens,
+      outputTokens,
+      reasoningTokens: total((usage) => usage.completion_tokens_details?.reasoning_tokens),
+      costUsd: price
+        ? ((inputTokens - cachedTokens) * price.input +
+            cachedTokens * price.cached +
+            outputTokens * price.output) /
+          1_000_000
+        : null,
+    };
+  });
 }
 
 async function runAction<T>(

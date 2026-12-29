@@ -18,14 +18,14 @@ if (apiKey && apiKey.startsWith("sk-proj-") && !projectId) {
   );
 }
 
-// Cheap model client (for gpt-4o-mini)
+// First-pass identification client (models are configured in aiModels.ts)
 export const openaiCheap = new OpenAI({
   apiKey: apiKey!,
   baseURL: baseUrl,
   project: projectId,
 });
 
-// Premium model client (for gpt-4o / gpt-5)
+// Valuation and optional identification fallback client
 export const openaiPremium = new OpenAI({
   apiKey: apiKey!,
   baseURL: baseUrl,

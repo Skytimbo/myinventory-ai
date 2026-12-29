@@ -87,6 +87,27 @@ describe("AI routes", () => {
     });
   });
 
+  it.each([
+    ["identify", "identify", "IDENTIFY_FAILED"],
+    ["estimate-value", "estimateValue", "VALUATION_FAILED"],
+  ] as const)("tells the user about a billing failure on /%s without upstream text", async (route, method, code) => {
+    const { app, storage, objectStorage, analyzer } = await createTestApp();
+    await seedItem(storage, objectStorage, { analysisMetadata: { model: "openai" } });
+    const error = Object.assign(new Error("secret upstream text"), {
+      status: 429,
+      code: "insufficient_quota",
+      aiModel: "gpt-6-luna",
+    });
+    vi.spyOn(analyzer, method).mockRejectedValueOnce(error);
+    const agent = await login(app);
+
+    const response = await agent.post(`/api/items/${ITEM_ID}/${route}`).expect(502);
+
+    expect(response.body.code).toBe(code);
+    expect(response.body.error).toContain("spending limit");
+    expect(response.body.error).not.toContain("secret upstream text");
+  });
+
   describe("POST /api/items/:id/estimate-value", () => {
     it("requires authentication", async () => {
       const { app } = await createTestApp();

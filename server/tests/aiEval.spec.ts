@@ -4,6 +4,7 @@ import os from "os";
 import path from "path";
 import { promisify } from "util";
 import { build } from "esbuild";
+import { APIError } from "openai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_OUT_DIR,
@@ -14,9 +15,11 @@ import {
   redactSecrets,
   resolveOutDir,
   runEvaluation,
+  summarizeUsage,
   writeResults,
   type EvalRun,
 } from "../../scripts/ai-eval-lib";
+import { DEFAULT_MODEL_CONFIG } from "../aiModels";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
@@ -204,7 +207,7 @@ describe("runEvaluation", () => {
 
     expect(run).toMatchObject({
       mode: "openai",
-      models: { identifyCheap: "gpt-4o-mini", identifyPremium: "gpt-4o", valuation: "gpt-4o" },
+      models: { identify: "gpt-6-luna", valuation: "gpt-6-luna", identifyFallback: null, reasoningEffort: "none" },
       promptVersions: { identify: "identify-v3", valuation: "valuation-v4" },
       summary: { items: 1, failures: 0, mismatches: 0, skipped: 0 },
       abortedReason: null,
@@ -214,20 +217,20 @@ describe("runEvaluation", () => {
     expect(item.photos[0]).toMatchObject({ file: "1.jpg", bytes: JPEG.length });
     expect(item.identify).toMatchObject({
       promptVersion: "identify-v3",
-      model: "gpt-4o-mini",
+      model: "gpt-6-luna",
       parsed: { name: "River rock", uncertainty: "low" },
       error: null,
     });
     expect(item.estimate).toMatchObject({
       promptVersion: "valuation-v4",
-      model: "gpt-4o",
+      model: "gpt-6-luna",
       parsed: { status: "nonmarketable", likely: null },
       error: null,
     });
     expect(item.match).toBe(true);
     expect(item.calls.map((call) => [call.action, call.client, call.request.model])).toEqual([
-      ["identify", "cheap", "gpt-4o-mini"],
-      ["estimate", "premium", "gpt-4o"],
+      ["identify", "cheap", "gpt-6-luna"],
+      ["estimate", "premium", "gpt-6-luna"],
     ]);
     expect(item.calls[1].response).toEqual(reply(VALUATION_ROCK));
     for (const field of ["startedAt", "finishedAt"] as const) {
@@ -247,20 +250,57 @@ describe("runEvaluation", () => {
     const photosDir = await makePhotos({ crock: null });
     const cheap = fakeClient(async () => reply({ name: "Jar", confidence: 0.1 }));
     const premium = fakeClient(async (params: unknown) =>
-      (params as { model: string }).model === "gpt-4o" &&
+      (params as { model: string }).model === "gpt-6.1-terra" &&
       JSON.stringify(params).includes("identifying")
         ? reply({ ...IDENTIFY_ROCK, name: "Stoneware crock", confidence: 0.5 })
         : reply(VALUATION_ROCK)
     );
 
-    const run = await runEvaluation({ photosDir, clients: { cheap, premium } });
+    const run = await runEvaluation({ photosDir, clients: { cheap, premium }, models: { ...DEFAULT_MODEL_CONFIG, identifyFallback: "gpt-6.1-terra" } });
 
     expect(run.items[0].calls.map((call) => `${call.action}:${call.client}`)).toEqual([
       "identify:cheap",
       "identify:premium",
       "estimate:premium",
     ]);
-    expect(run.items[0].identify?.model).toBe("gpt-4o");
+    expect(run.items[0].identify?.model).toBe("gpt-6.1-terra");
+  });
+
+  it("stops when the account has no credit", async () => {
+    const photosDir = await makePhotos({ a: null, b: null });
+    const client = fakeClient(async () => {
+      throw APIError.generate(429, { error: { message: "No credit", code: "credit_balance_exhausted" } }, undefined, new Headers());
+    });
+
+    const run = await runEvaluation({ photosDir, clients: { cheap: client, premium: client } });
+
+    expect(run.abortedReason).toContain("billing");
+    expect(run.items[0].identify?.error).toMatchObject({ status: 429, kind: "billing" });
+    expect(run.items[1].skipped).toContain("billing");
+  });
+
+  it("reports latency, tokens, and estimated cost per action and model", () => {
+    const call = (ms: number, usage?: object) => ({
+      action: "identify" as const,
+      client: "cheap" as const,
+      startedAt: new Date(0).toISOString(),
+      finishedAt: new Date(ms).toISOString(),
+      request: { model: "gpt-6-luna", temperature: 0, seed: 42, reasoningEffort: "none", maxCompletionTokens: 2000, content: [] },
+      ...(usage ? { response: { usage } } : { error: { name: "Error", message: "x" } }),
+    });
+
+    const [usage] = summarizeUsage([
+      call(1000, { prompt_tokens: 3000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 1000 } }),
+      call(3000, { prompt_tokens: 3000, completion_tokens: 300, completion_tokens_details: { reasoning_tokens: 100 } }),
+      call(9000),
+    ]);
+
+    expect(usage).toMatchObject({
+      calls: 3, failedCalls: 1, medianMs: 3000, maxMs: 9000,
+      inputTokens: 6000, cachedTokens: 1000, outputTokens: 500, reasoningTokens: 100,
+    });
+    // 5000 x $0.10 + 1000 x $0.01 + 500 x $0.50, per million
+    expect(usage.costUsd).toBeCloseTo(0.00076, 8);
   });
 
   it("stops after invalid credentials and never attempts valuation", async () => {
@@ -403,6 +443,8 @@ describe("ai:eval isolation", () => {
     expect(inputs).toEqual([
       "scripts/ai-eval-lib.ts",
       "scripts/ai-eval.ts",
+      "server/aiErrors.ts",
+      "server/aiModels.ts",
       "server/analyzer.ts",
       "shared/valuationVocabulary.ts",
     ]);

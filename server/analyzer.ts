@@ -11,6 +11,8 @@
  */
 
 import type OpenAI from "openai";
+import { sanitizeAIText, tagModel } from "./aiErrors";
+import { buildVisionRequest, DEFAULT_MODEL_CONFIG, type AIModelConfig } from "./aiModels";
 import {
   VALUATION_ASSUMPTIONS,
   VALUATION_SCOPES,
@@ -19,16 +21,13 @@ import {
 } from "../shared/valuationVocabulary";
 
 export const IDENTIFY_PROMPT_VERSION = "identify-v3";
-export const IDENTIFY_MODEL_CHEAP = "gpt-4o-mini";
-export const IDENTIFY_MODEL_PREMIUM = "gpt-4o";
 export const VALUATION_PROMPT_VERSION = "valuation-v4";
-export const VALUATION_MODEL = "gpt-4o";
 
 /** Upper bound for a plausible household-inventory estimate (USD) */
 const MAX_ESTIMATE_USD = 10_000_000;
 
-/** Below this confidence the cheap model's answer is retried on the premium model */
-const PREMIUM_FALLBACK_THRESHOLD = 0.4;
+/** Below this confidence an identification is retried on the fallback model, if one is configured */
+const FALLBACK_THRESHOLD = 0.4;
 
 /** Maximum number of item photos sent to the model per request */
 export const MAX_AI_IMAGES = 4;
@@ -131,9 +130,9 @@ export interface IAnalyzer {
 /**
  * OpenAI-based image analyzer
  *
- * Identification uses a tiered approach:
- * 1. Try gpt-4o-mini first (cheap, fast)
- * 2. If confidence < 0.4, fallback to gpt-4o (premium, accurate)
+ * Models come from AIModelConfig (server/aiModels.ts). If an identification's
+ * confidence is < 0.4 and a fallback model is configured, the fallback's answer
+ * is used instead. Valuation always uses exactly one model.
  */
 export class OpenAIAnalyzer implements IAnalyzer {
   readonly capabilities: AnalyzerCapabilities = {
@@ -143,34 +142,33 @@ export class OpenAIAnalyzer implements IAnalyzer {
 
   constructor(
     private openaiCheap: OpenAI,
-    private openaiPremium: OpenAI
+    private openaiPremium: OpenAI,
+    private models: AIModelConfig = DEFAULT_MODEL_CONFIG
   ) {}
 
   async identify(images: Buffer[]): Promise<IdentificationResult> {
-    const cheap = await this.identifyWithModel(
-      this.openaiCheap,
-      IDENTIFY_MODEL_CHEAP,
-      images
-    );
+    const { identify, identifyFallback } = this.models;
+    const first = await this.identifyWithModel(this.openaiCheap, identify, images, 0.4);
 
-    if (cheap.confidence >= PREMIUM_FALLBACK_THRESHOLD) {
-      return cheap;
+    if (!identifyFallback || first.confidence >= FALLBACK_THRESHOLD) {
+      return first;
     }
 
-    return this.identifyWithModel(this.openaiPremium, IDENTIFY_MODEL_PREMIUM, images);
+    return this.identifyWithModel(this.openaiPremium, identifyFallback, images, 0.9);
   }
 
   async estimateValue(input: ValuationInput): Promise<ValuationResult> {
     const { parsed, response } = await requestJson(
       this.openaiPremium,
-      VALUATION_MODEL,
+      this.models.valuation,
       input.images,
-      getValuationPrompt(input)
+      getValuationPrompt(input),
+      this.models.reasoningEffort
     );
 
     return {
       ...parseValuation(parsed),
-      model: VALUATION_MODEL,
+      model: this.models.valuation,
       promptVersion: VALUATION_PROMPT_VERSION,
       raw: response,
     };
@@ -179,12 +177,19 @@ export class OpenAIAnalyzer implements IAnalyzer {
   private async identifyWithModel(
     client: OpenAI,
     model: string,
-    images: Buffer[]
+    images: Buffer[],
+    defaultConfidence: number
   ): Promise<IdentificationResult> {
-    const { parsed, response } = await requestJson(client, model, images, getIdentifyPrompt());
+    const { parsed, response } = await requestJson(
+      client,
+      model,
+      images,
+      getIdentifyPrompt(),
+      this.models.reasoningEffort
+    );
 
     return {
-      ...parseIdentification(parsed, model === IDENTIFY_MODEL_PREMIUM ? 0.9 : 0.4),
+      ...parseIdentification(parsed, defaultConfidence),
       model,
       promptVersion: IDENTIFY_PROMPT_VERSION,
       raw: response,
@@ -440,38 +445,35 @@ export async function requestJson(
   client: OpenAI,
   model: string,
   images: Buffer[],
-  prompt: string
+  prompt: string,
+  reasoningEffort: AIModelConfig["reasoningEffort"] = DEFAULT_MODEL_CONFIG.reasoningEffort
 ): Promise<{ parsed: Record<string, unknown>; response: unknown }> {
   if (images.length === 0) {
     throw new Error("At least one image is required");
   }
 
-  const response = await client.chat.completions.create({
-    model,
-    messages: [
-      {
-        role: "user",
-        content: [
-          ...images.slice(0, MAX_AI_IMAGES).map((image) => ({
-            type: "image_url" as const,
-            image_url: {
-              url: `data:${detectImageMime(image)};base64,${image.toString("base64")}`,
-            },
-          })),
-          {
-            type: "text" as const,
-            text: prompt,
-          },
-        ],
-      },
-    ],
-    response_format: { type: "json_object" },
-    max_tokens: 1000,
-    temperature: 0,
-    seed: 42,
-  });
+  const imageUrls = images
+    .slice(0, MAX_AI_IMAGES)
+    .map((image) => `data:${detectImageMime(image)};base64,${image.toString("base64")}`);
 
-  const content = response.choices[0]?.message?.content;
+  let response: OpenAI.Chat.Completions.ChatCompletion;
+  try {
+    response = await client.chat.completions.create(
+      buildVisionRequest(model, imageUrls, prompt, reasoningEffort)
+    );
+  } catch (error) {
+    tagModel(error, model);
+    throw error;
+  }
+
+  const choice = response.choices[0];
+  if (choice?.finish_reason === "length") {
+    throw new Error("AI response was cut off at the token limit");
+  }
+  if (choice?.message?.refusal) {
+    throw new Error("AI declined to answer");
+  }
+  const content = choice?.message?.content;
   if (!content) {
     throw new Error("No response from AI");
   }
@@ -626,6 +628,6 @@ export async function openAIHealthCheck(
     await openaiClient.models.list();
     return { ok: true };
   } catch (err: any) {
-    return { ok: false, error: err.message };
+    return { ok: false, error: sanitizeAIText(String(err?.message ?? err)) };
   }
 }
