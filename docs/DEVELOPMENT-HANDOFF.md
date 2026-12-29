@@ -80,7 +80,7 @@ At this checkpoint `myinventory_dev` holds a restored copy of synthetic data (11
 
 ## Pending release: GPT-6 models
 
-Branch `feat/gpt-6-luna` (local only) replaces GPT-4o, which OpenAI retires on 2027-01-14, with GPT-6.1 Terra for identification and GPT-6 Luna for valuation. Results: [AI-MODEL-COMPARISON.md](AI-MODEL-COMPARISON.md). Procedure awaiting review: [RELEASE-GPT-6.md](RELEASE-GPT-6.md).
+Branch `feat/gpt-6-luna` (in review) replaces GPT-4o, which OpenAI retires on 2027-01-14, with GPT-6.1 Terra for identification and GPT-6 Luna for valuation. Results: [AI-MODEL-COMPARISON.md](AI-MODEL-COMPARISON.md). Procedure awaiting review: [RELEASE-GPT-6.md](RELEASE-GPT-6.md).
 
 ## Outstanding verification
 
