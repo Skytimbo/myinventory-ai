@@ -104,6 +104,20 @@ Limits of this evidence: one easy, well-spaced group. Crowded scenes and look-al
 
 The photos, raw model output, and test databases stay on the owner's Mac, excluded from Git. More paid calls, a push, a release, and the features marked "not built" each need the owner's approval.
 
+## Local feature: collections
+
+Same branch, also **local only**. A space is saved as up to four photos with a location, without AI or individual items. Design and rules: [GROUP-INVENTORY.md](GROUP-INVENTORY.md). No migration beyond 0004.
+
+- `958f8c9`: collections with search, browsing by place, a swipeable gallery, and later identification. The owner tested it on an Android phone on 2026-12-30 and passed it for usability.
+- The commit after it, from the owner's feedback: one **Add** button with two choices, suggested locations and container IDs, editing a collection, and small previews for browsing. Checked with automated tests and fake AI only; **the owner's final phone check is pending.**
+
+For a release:
+
+- New dependency `sharp`, which makes previews. It installs a prebuilt binary for the server's platform. Confirm it on the Railway build.
+- Previews add files under `previews/` in the uploads volume, roughly 50 to 150 KB per photo viewed.
+- `react-webcam` was removed. **Add** now uses the phone's own camera at full resolution instead of a video frame. On a computer, **Take photo** opens a file picker.
+- The header's Quick switch and Upload Image button were replaced by the item choice in **Add**, which takes up to four views instead of ten. Existing items with more photos are unaffected.
+
 ## Outstanding verification
 
 1. **Real-browser usability.** Not yet done by a person: batch capture with real phone photos (HEIC/large JPEGs, 25+ files), the Unsorted tray, edit, confirm, and Use on a phone-width screen and on desktop. Check that labels and the confirm button read clearly and that nothing feels like a verification chore.

@@ -71,16 +71,15 @@ test('inventories several things from two photos on a phone', async ({ page, req
   expect(await pageOverflow()).toBe(0);
 
   // Photograph
-  await page.getByTestId('button-group-inventory').click();
-  await page.getByTestId('mode-items').click();
-  await page.getByTestId('input-group-files').setInputFiles(
+  await page.getByTestId('button-add').click();
+  await page.getByTestId('input-add-files').setInputFiles(
     photos.map((buffer, i) => ({ name: `angle-${i + 1}.jpg`, mimeType: 'image/jpeg', buffer }))
   );
-  await page.getByTestId('input-group-location').fill('Garage');
-  await page.getByTestId('input-group-container').fill('Blue bin');
-  await expect(page.getByAltText(/Angle/)).toHaveCount(2);
+  await page.getByTestId('input-location').fill('Garage');
+  await page.getByTestId('input-container').fill('Blue bin');
+  await expect(page.getByAltText(/^View/)).toHaveCount(2);
   await page.screenshot({ path: 'test-results/group-1-photograph.png' });
-  await page.getByTestId('button-find-items').click();
+  await page.getByTestId('button-save-identify').click();
 
   // Review
   await expect(page.getByTestId('proposal-p4')).toBeVisible();
@@ -100,7 +99,10 @@ test('inventories several things from two photos on a phone', async ({ page, req
   // An unfinished list survives closing and a reload
   await page.getByRole('button', { name: 'Close' }).click();
   await page.reload();
-  await page.getByTestId('button-resume-group').click();
+  const saved = page.locator('button[data-testid^="collection-"]').first();
+  await expect(saved).toContainText('Items to review');
+  await saved.click();
+  await page.getByTestId('button-identify-collection').click();
   await page.getByTestId('input-name-p1').fill('Workshop drill');
   await page.getByText('Contents and details').first().click();
   await page.getByTestId('part-p1-charger').click();
@@ -119,7 +121,7 @@ test('inventories several things from two photos on a phone', async ({ page, req
   await page.screenshot({ path: 'test-results/group-4-saved.png' });
   await page.getByTestId('button-group-done').click();
   await expect(dialog).toBeHidden();
-  await expect(page.getByTestId('button-resume-group')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Close' }).click();
 
   const created = (await (await request.get('/api/items')).json()).filter(
     (item: { identification?: { group?: unknown } }) => item.identification?.group
@@ -160,19 +162,20 @@ test('saves a four-photo collection, finds it, looks through it, and identifies 
   });
 
   const save = async (files: Buffer[], fields: Record<string, string>) => {
-    await page.getByTestId('button-group-inventory').click();
-    await page.getByTestId('input-group-files').setInputFiles(files.map((buffer, i) => ({ name: `view-${i + 1}.jpg`, mimeType: 'image/jpeg', buffer })));
-    for (const [key, value] of Object.entries(fields)) await page.getByTestId(`input-group-${key}`).fill(value);
+    await page.getByTestId('button-add').click();
+    if (fields.description) await page.getByTestId('button-show-description').click();
+    await page.getByTestId('input-add-files').setInputFiles(files.map((buffer, i) => ({ name: `view-${i + 1}.jpg`, mimeType: 'image/jpeg', buffer })));
+    for (const [key, value] of Object.entries(fields)) await page.getByTestId(`input-${key}`).fill(value);
     await expect(page.getByTestId('button-save-collection')).toBeInViewport({ ratio: 1 });
     await page.screenshot({ path: 'test-results/collection-1-capture.png' });
     await page.getByTestId('button-save-collection').click();
-    await expect(page.getByTestId('dialog-group-inventory')).toBeHidden();
+    await expect(page.getByTestId('dialog-add')).toBeHidden();
   };
   await save(photos, { location: 'Lake Street / Living room / Bookcase / Shelf 1', description: 'Travel books', container: 'BIN-014' });
   await save(photos.slice(0, 1), { location: 'Lake Street / Garage / Shelf 10', description: 'Paint' });
 
-  const cards = page.locator('[data-testid^="collection-"]').filter({ has: page.locator('img') });
-  await expect(cards).toHaveCount(2);
+  const cards = page.locator('button[data-testid^="collection-"]');
+  await expect(cards.filter({ hasText: 'Lake Street' })).toHaveCount(2);
   expect(aiRequests).toBe(0);
   expect((await (await request.get('/api/items')).json()).length).toBe(itemsBefore);
   expect(await unsorted()).toBe(unsortedBefore);
@@ -235,4 +238,59 @@ test('saves a four-photo collection, finds it, looks through it, and identifies 
   const created = (await (await request.get('/api/items')).json()).filter((item: { identification?: { group?: unknown } }) => item.identification?.group);
   expect(created).toHaveLength(4);
   for (const item of created) await request.delete(`/api/items/${item.id}`);
+});
+
+test('suggests known places, edits a collection, and adds one item from two views', async ({ page, request }) => {
+  await page.goto('/');
+  const photo = { name: 'view.jpg', mimeType: 'image/jpeg', buffer: await drawScene(page, false) };
+  const saved = await (await request.post('/api/collections', { multipart: { photos: photo, location: 'Elm House / Attic / Shelf 1', container: 'TRUNK-007' } })).json();
+  await page.reload();
+  const before = (await (await request.get('/api/items')).json()).length;
+
+  // One Add button, and a known container brings its place with it
+  await expect(page.getByRole('button', { name: 'Add', exact: true }).first()).toBeVisible();
+  await page.getByTestId('button-add').click();
+  await page.getByTestId('input-add-files').setInputFiles([photo]);
+  await page.getByTestId('input-container').fill('trunk');
+  await page.screenshot({ path: 'test-results/add-1-suggest.png' });
+  await page.getByTestId('suggestions-container').getByText('TRUNK-007').tap();
+  await expect(page.getByTestId('input-location')).toHaveValue('Elm House / Attic / Shelf 1');
+  await expect(page.getByTestId('button-save-identify')).toBeInViewport({ ratio: 1 });
+  await page.screenshot({ path: 'test-results/add-2-space.png' });
+
+  // The same photo can become an item instead
+  await page.getByTestId('kind-item').click();
+  await page.getByTestId('input-add-files').setInputFiles([{ ...photo, name: 'label.jpg' }]);
+  await page.screenshot({ path: 'test-results/add-3-item.png' });
+  await page.getByTestId('button-save-item').click();
+  await expect(page.getByTestId('dialog-add')).toBeHidden();
+  const items = await (await request.get('/api/items')).json();
+  expect(items).toHaveLength(before + 1);
+  const item = items.find((entry: { location: string }) => entry.location === 'Elm House / Attic / Shelf 1 › TRUNK-007');
+  expect(item.imageUrls).toHaveLength(2);
+  // Single-item identification and valuation still work
+  await page.getByTestId(`button-estimate-${item.id}`).click();
+  await expect.poll(async () => (await (await request.get(`/api/items/${item.id}`)).json()).valuation?.status).toBe('estimated');
+
+  // Browsing uses the small copy, looking closely uses the original
+  const card = page.getByTestId(`collection-${saved.id}`);
+  const small = await request.get(`${saved.photos[0].objectPath}?size=small`);
+  expect(small.headers()['content-type']).toContain('image/webp');
+  expect((await (await request.get(saved.photos[0].objectPath)).body()).equals(photo.buffer)).toBe(true);
+  await expect(card.locator('img')).toHaveAttribute('src', /size=small$/);
+  expect(await card.locator('img').evaluate((image: HTMLImageElement) => image.decode().then(() => image.naturalWidth))).toBeGreaterThan(100);
+
+  // Edit
+  await card.click();
+  await page.getByTestId('button-edit-collection').click();
+  await page.getByTestId('input-location').fill('Elm House / Basement');
+  await page.getByTestId('input-location').blur();
+  await page.screenshot({ path: 'test-results/add-4-edit.png' });
+  await page.getByTestId('button-save-details').click();
+  await expect(page.getByTestId('dialog-collection')).toContainText('Elm House / Basement');
+  await expect(page.getByAltText('View 1 of 1')).toHaveAttribute('src', saved.photos[0].objectPath);
+  await expect(page.getByTestId('button-identify-collection')).toBeVisible();
+  const [edited] = (await (await request.get('/api/collections')).json()).filter((entry: { id: string }) => entry.id === saved.id);
+  expect(edited).toEqual({ ...saved, location: 'Elm House / Basement' });
+  await request.delete(`/api/items/${item.id}`);
 });

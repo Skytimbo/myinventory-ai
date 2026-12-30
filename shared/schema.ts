@@ -225,6 +225,8 @@ export interface CollectionRecord {
   /** Every photo, in the order the owner arranged them */
   photoIds: string[];
   savedAt: string;
+  /** Last change to the location, container, or description */
+  updatedAt?: string;
 }
 
 /**

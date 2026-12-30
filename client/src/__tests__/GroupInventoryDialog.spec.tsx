@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { GroupInventoryDialog } from '@/components/GroupInventoryDialog';
-import { defaultPicture, proposalConcerns, rememberGroup, unfinishedGroup } from '@/lib/groupInventory';
+import { defaultPicture, proposalConcerns } from '@/lib/groupInventory';
 import { centerBox, cropStyle, scaleBox } from '@/lib/photoBox';
 import { queryClient } from '@/lib/queryClient';
 
@@ -39,47 +39,32 @@ function mockFetch(handlers: Record<string, Handler>) {
   return calls;
 }
 const json = (body: unknown, status = 200) => () => new Response(JSON.stringify(body), { status });
-const upload = {
-  'POST /api/capture-sessions': json({ id: 'session-1' }, 201),
-  'POST /api/capture-sessions/session-1/batches': json({ batch: { id: 'batch-1', context: {} }, photos: [photo('photo-1')] }, 201),
-};
 const PROPOSE = 'POST /api/capture-batches/batch-1/group-proposal';
 const SAVE = 'POST /api/capture-batches/batch-1/group-items';
-const image = (name: string) => new File(['x'], name, { type: 'image/jpeg' });
-const pick = (files: File[]) => fireEvent.change(screen.getByTestId('input-group-files'), { target: { files } });
+const READ = 'GET /api/capture-batches/batch-1/group';
 
-const onOpenChange = vi.fn();
-const open = (props: { batchId?: string; identify?: boolean } = {}) =>
+const onClose = vi.fn();
+const open = () =>
   render(
     <QueryClientProvider client={queryClient}>
-      <GroupInventoryDialog open onOpenChange={onOpenChange} {...props} />
+      <GroupInventoryDialog batchId="batch-1" onClose={onClose} />
     </QueryClientProvider>
   );
-const openForItems = () => {
-  open();
-  fireEvent.click(screen.getByTestId('mode-items'));
-};
 
 describe('GroupInventoryDialog', () => {
   beforeEach(() => {
     queryClient.clear();
     localStorage.clear();
-    onOpenChange.mockClear();
-    URL.createObjectURL = vi.fn(() => `blob:${Math.random()}`);
-    URL.revokeObjectURL = vi.fn();
+    onClose.mockClear();
   });
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
   });
 
-  it('photographs, reviews, and saves only what the owner confirmed', async () => {
-    const calls = mockFetch({ ...upload, [PROPOSE]: json(group()), [SAVE]: json({ items: [{ id: 'a' }, { id: 'b' }] }, 201) });
-    openForItems();
-    pick([1, 2, 3, 4, 5].map((n) => image(`${n}.jpg`)));
-    expect(screen.getAllByAltText(/Angle/)).toHaveLength(4);
-    fireEvent.change(screen.getByTestId('input-group-location'), { target: { value: 'Garage' } });
-    fireEvent.click(screen.getByTestId('button-find-items'));
+  it('finds, reviews, and saves only what the owner confirmed, from the saved photos', async () => {
+    const calls = mockFetch({ [READ]: json(group({ proposal: null })), [PROPOSE]: json(group()), [SAVE]: json({ items: [{ id: 'a' }, { id: 'b' }] }, 201) });
+    open();
 
     fireEvent.change(await screen.findByTestId('input-name-p1'), { target: { value: 'My drill' } });
     fireEvent.click(screen.getByTestId('part-p1-charger'));
@@ -95,68 +80,46 @@ describe('GroupInventoryDialog', () => {
     fireEvent.click(screen.getByTestId('button-group-save'));
     expect(await screen.findByTestId('text-group-saved')).toHaveTextContent('Saved to Garage › Blue bin');
     expect(screen.getByText('2 items saved')).toBeInTheDocument();
-    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId('button-group-done'));
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-
-    const form = calls.find((call) => call.key.endsWith('/batches'))!.body as FormData;
-    expect(form.getAll('photos')).toHaveLength(4);
-    expect(form.get('location')).toBe('Garage');
+    expect(onClose).toHaveBeenCalled();
+    expect(calls.filter((call) => call.key.startsWith('POST')).map((call) => call.key)).toEqual([PROPOSE, SAVE]);
     const saves = calls.filter((call) => call.key === SAVE);
     expect(saves).toHaveLength(1);
     expect(JSON.parse(String(saves[0].body)).items).toEqual([
       { proposalId: 'p1', name: 'My drill', description: 'Synthetic.', category: 'Tools', contents: ['charger', '12 bits'], picture: { photoId: 'photo-1', box } },
       { proposalId: 'p2', name: 'Blue mug', description: 'Synthetic.', category: 'Tools', contents: [], picture: { photoId: 'photo-1', box: null } },
     ]);
-    expect(localStorage.getItem('groupInventoryBatch')).toBeNull();
+    expect(localStorage).toHaveLength(0);
   });
 
-  it('retries identification without uploading the photos again', async () => {
+  it('retries after a failure, still using the saved photos', async () => {
     let answer = json({ error: 'Could not list the items. Your photos are saved.' }, 502);
-    const calls = mockFetch({ ...upload, [PROPOSE]: () => answer() });
-    openForItems();
-    pick([image('1.jpg')]);
-    fireEvent.click(screen.getByTestId('button-find-items'));
+    const calls = mockFetch({ [READ]: json(group({ proposal: null })), [PROPOSE]: () => answer() });
+    open();
     await waitFor(() => expect(screen.getByTestId('button-find-items')).toHaveTextContent('Try again'));
-
     answer = json(group());
     fireEvent.click(screen.getByTestId('button-find-items'));
     await screen.findByTestId('proposal-p1');
-    expect(calls.filter((call) => call.key.endsWith('/batches'))).toHaveLength(1);
+    expect(calls.filter((call) => call.key.startsWith('POST')).map((call) => call.key)).toEqual([PROPOSE, PROPOSE]);
   });
 
-  it('resumes an unfinished group after a reload without running AI', async () => {
-    localStorage.setItem('groupInventoryBatch', 'batch-1');
-    const calls = mockFetch({ 'GET /api/capture-batches/batch-1/group': json(group()) });
-    open({ batchId: 'batch-1' });
+  it('reopens a list with the corrections made, without running AI again', async () => {
+    const calls = mockFetch({ [READ]: json(group()) });
+    open();
     expect(await screen.findByTestId('concerns-p2')).toHaveTextContent('May be the same object as item 3');
-    expect(calls.some((call) => call.key === PROPOSE)).toBe(false);
-  });
-
-  it('keeps a closed list so it can be resumed', async () => {
-    mockFetch({ ...upload, [PROPOSE]: json(group()) });
-    openForItems();
-    pick([image('1.jpg')]);
-    fireEvent.click(screen.getByTestId('button-find-items'));
-    await screen.findByTestId('proposal-p1');
     fireEvent.change(screen.getByTestId('input-name-p1'), { target: { value: 'My drill' } });
     fireEvent.click(screen.getByText('Close'));
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-    expect(unfinishedGroup()).toBe('batch-1');
-    // The next capture starts fresh
-    expect(screen.getByTestId('mode-collection')).toHaveAttribute('aria-checked', 'true');
+    expect(onClose).toHaveBeenCalled();
     cleanup();
-
-    // Resuming keeps the correction
-    mockFetch({ 'GET /api/capture-batches/batch-1/group': json(group()) });
-    open({ batchId: 'batch-1' });
+    open();
     expect(await screen.findByTestId('input-name-p1')).toHaveValue('My drill');
+    expect(calls.some((call) => call.key.startsWith('POST'))).toBe(false);
   });
 
   it('lets the owner pick another photo, move the box, or use the whole photo', async () => {
-    localStorage.setItem('groupInventoryBatch', 'batch-1');
-    const calls = mockFetch({ 'GET /api/capture-batches/batch-1/group': json(group()), [SAVE]: json({ items: [{ id: 'a' }] }, 201) });
-    open({ batchId: 'batch-1' });
+    const calls = mockFetch({ [READ]: json(group()), [SAVE]: json({ items: [{ id: 'a' }] }, 201) });
+    open();
     fireEvent.click(await screen.findByTestId('button-picture-p1'));
     fireEvent.click(screen.getByTestId('button-angle-p1-2'));
     expect(screen.getByTestId('button-whole-p1')).toBeDisabled();
@@ -171,62 +134,10 @@ describe('GroupInventoryDialog', () => {
     expect(items[0].picture).toEqual({ photoId: 'photo-2', box: { left: 0.35, top: 0.35, width: 0.3, height: 0.3 } });
   });
 
-  it('forgets a group that was already saved', async () => {
-    localStorage.setItem('groupInventoryBatch', 'batch-1');
-    mockFetch({ 'GET /api/capture-batches/batch-1/group': json(group({ savedItems: [{ id: 'a' }] })) });
-    open({ batchId: 'batch-1' });
-    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
-    expect(unfinishedGroup()).toBeNull();
-  });
-
-  it('saves a collection by default, with one request and no AI', async () => {
-    const calls = mockFetch({ 'POST /api/collections': json({ id: 'c1', location: 'Garage', container: null }, 201) });
+  it('closes a list that was already saved', async () => {
+    mockFetch({ [READ]: json(group({ savedItems: [{ id: 'a' }] })) });
     open();
-    expect(screen.getByTestId('button-save-collection')).toBeDisabled();
-    pick([1, 2, 3, 4].map((n) => image(`${n}.jpg`)));
-    expect(screen.getByTestId('button-save-collection')).toHaveTextContent('Add a location to save');
-    fireEvent.change(screen.getByTestId('input-group-location'), { target: { value: ' Garage ' } });
-    fireEvent.change(screen.getByTestId('input-group-description'), { target: { value: 'Paint' } });
-    fireEvent.click(screen.getByTestId('button-save-collection'));
-    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
-
-    const posts = calls.filter((call) => call.key.startsWith('POST'));
-    expect(posts.map((call) => call.key)).toEqual(['POST /api/collections']);
-    const form = posts[0].body as FormData;
-    expect((form.getAll('photos') as File[]).map((file) => file.name)).toEqual(['1.jpg', '2.jpg', '3.jpg', '4.jpg']);
-    expect([form.get('location'), form.get('description'), form.get('container')]).toEqual(['Garage', 'Paint', null]);
-    expect(unfinishedGroup()).toBeNull();
-  });
-
-  it('keeps the photos and text when a collection could not be saved', async () => {
-    mockFetch({ 'POST /api/collections': json({ error: 'No' }, 500) });
-    open();
-    pick([image('1.jpg')]);
-    fireEvent.change(screen.getByTestId('input-group-location'), { target: { value: 'Garage' } });
-    fireEvent.click(screen.getByTestId('button-save-collection'));
-    await waitFor(() => expect(screen.getByTestId('button-save-collection')).toBeEnabled());
-    expect(onOpenChange).not.toHaveBeenCalled();
-    expect(screen.getAllByAltText(/Angle/)).toHaveLength(1);
-    expect(screen.getByTestId('input-group-location')).toHaveValue('Garage');
-  });
-
-  it('identifies a saved collection from its own photos, without an upload', async () => {
-    const calls = mockFetch({
-      'GET /api/capture-batches/batch-1/group': json(group({ proposal: null })),
-      [PROPOSE]: json(group()),
-    });
-    open({ batchId: 'batch-1', identify: true });
-    await screen.findByTestId('proposal-p1');
-    expect(calls.filter((call) => call.key.startsWith('POST')).map((call) => call.key)).toEqual([PROPOSE]);
-    expect(screen.queryByTestId('button-group-restart')).toBeNull();
-    // The collection itself is where this resumes
-    expect(unfinishedGroup()).toBeNull();
-  });
-
-  it('remembers more than one unfinished group', () => {
-    rememberGroup('a');
-    rememberGroup('b');
-    expect(unfinishedGroup()).toBe('b');
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 });
 

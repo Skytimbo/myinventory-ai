@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Camera, Check, Images, Loader2, Undo2, X } from "lucide-react";
-import type { BatchContext, Collection, GroupProposal, GroupProposalItem, InventoryItem, Photo, PhotoBox, PhotoCrop } from "@shared/schema";
+import { useEffect, useState } from "react";
+import { AlertTriangle, Check, Loader2, Undo2, X } from "lucide-react";
+import type { BatchContext, GroupProposal, GroupProposalItem, InventoryItem, Photo, PhotoBox, PhotoCrop } from "@shared/schema";
 import { CroppedPhoto } from "@/components/CroppedPhoto";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -10,15 +9,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
-import { COLLECTIONS_KEY, describeContext, invalidateCaptureQueries } from "@/lib/captureQueries";
-import { recentLocations } from "@/lib/collections";
-import { defaultPicture, forgetGroup, proposalConcerns, proposedPicture, rememberGroup, storedDrafts, storeDrafts } from "@/lib/groupInventory";
-import { centerBox, scaleBox } from "@/lib/photoBox";
+import { describeContext, invalidateCaptureQueries } from "@/lib/captureQueries";
+import { defaultPicture, forgetDrafts, proposalConcerns, proposedPicture, storedDrafts, storeDrafts } from "@/lib/groupInventory";
+import { centerBox, scaleBox, smallPhoto } from "@/lib/photoBox";
 import { apiErrorMessage, apiRequest } from "@/lib/queryClient";
 import { cn } from "@/lib/utils";
 
-const MAX_PHOTOS = 4;
-const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // the server's limit per photo
 /** Size of a new box when the owner points at an item the AI did not place */
 const NEW_BOX: PhotoBox = { left: 0, top: 0, width: 0.3, height: 0.3 };
 
@@ -42,10 +38,7 @@ interface Draft {
   picture: PhotoCrop;
 }
 
-type Step = "photograph" | "review" | "done";
-type Mode = "collection" | "items";
-const NO_PLACE = { location: "", container: "", description: "" };
-type Place = typeof NO_PLACE;
+type Step = "photos" | "review" | "done";
 
 const toDraft = (item: GroupProposalItem): Draft => ({
   include: true,
@@ -58,51 +51,22 @@ const toDraft = (item: GroupProposalItem): Draft => ({
 });
 
 interface GroupInventoryDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  /** Open photos that are already saved, instead of taking new ones */
-  batchId?: string;
-  /** The batch is a collection the owner asked to identify: ask the AI unless it already answered */
-  identify?: boolean;
+  /** A saved collection */
+  batchId: string;
+  onClose: () => void;
 }
 
 /**
- * Photograph one place or group from up to four angles, then either save it as
- * a collection (no AI) or list its items: photograph, review, save.
+ * Identify what is in a saved collection: find items (AI, once per
+ * collection), review, save. Mounting it is the owner's request to identify.
  */
-export function GroupInventoryDialog({ open, onOpenChange, batchId, identify }: GroupInventoryDialogProps) {
+export function GroupInventoryDialog({ batchId, onClose }: GroupInventoryDialogProps) {
   const { toast } = useToast();
-  const [step, setStep] = useState<Step>("photograph");
-  const [files, setFiles] = useState<File[]>([]);
-  const [mode, setMode] = useState<Mode>(batchId ? "items" : "collection");
-  const [place, setPlace] = useState(NO_PLACE);
+  const [step, setStep] = useState<Step>("photos");
   const [group, setGroup] = useState<GroupView | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [savedCount, setSavedCount] = useState(0);
-
-  const clear = () => {
-    setStep("photograph");
-    setFiles([]);
-    setPlace(NO_PLACE);
-    setGroup(null);
-    setDrafts({});
-  };
-
-  const startOver = () => {
-    if (group) forgetGroup(group.batchId);
-    clear();
-  };
-
-  /** Closing keeps photos not yet uploaded, and an unfinished list, which can be resumed */
-  const close = (next: boolean) => {
-    if (busy) return;
-    if (!next && group) {
-      clear();
-      setMode("collection");
-    }
-    onOpenChange(next);
-  };
 
   const showGroup = (view: GroupView) => {
     setGroup(view);
@@ -113,13 +77,13 @@ export function GroupInventoryDialog({ open, onOpenChange, batchId, identify }: 
     }
   };
 
+  // Closing the list, or the page, keeps the owner's corrections
   useEffect(() => {
     if (group && step === "review") storeDrafts(group.batchId, drafts);
   }, [group, step, drafts]);
 
-  // Open saved photos. Reading them never runs AI; only a request to identify does.
+  // The AI is asked only if this collection has no list yet
   useEffect(() => {
-    if (!open || group || !batchId) return;
     let current = true;
     setBusy("Opening…");
     apiRequest("GET", `/api/capture-batches/${batchId}/group`)
@@ -127,82 +91,34 @@ export function GroupInventoryDialog({ open, onOpenChange, batchId, identify }: 
       .then(async (view: GroupView) => {
         if (!current) return;
         if (view.savedItems.length) {
-          forgetGroup(batchId);
+          forgetDrafts(batchId);
           void invalidateCaptureQueries();
           toast({ title: "Already saved", description: "These items are in your inventory." });
-          onOpenChange(false);
+          onClose();
           return;
         }
         showGroup(view);
-        if (identify && !view.proposal) await findItems(view);
+        if (!view.proposal) await findItems();
       })
       .catch((error) => {
         if (!current) return;
-        if (error instanceof Error && error.message.startsWith("404")) forgetGroup(batchId);
         fail("Could not open these photos", error);
-        onOpenChange(false);
+        onClose();
       })
       .finally(() => current && setBusy(null));
     return () => {
       current = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [batchId]);
 
   const fail = (title: string, error: unknown) =>
     toast({ title, description: apiErrorMessage(error, "Check your connection and try again."), variant: "destructive" });
 
-  const addFiles = (added: File[]) => {
-    const usable = added.filter((file) => file.size <= MAX_PHOTO_BYTES);
-    if (usable.length < added.length) {
-      toast({ title: "Photo too large", description: "Each photo can be up to 10 MB.", variant: "destructive" });
-    }
-    if (files.length + usable.length > MAX_PHOTOS) {
-      toast({ title: `Up to ${MAX_PHOTOS} photos`, description: "Extra photos were not added." });
-    }
-    setFiles([...files, ...usable].slice(0, MAX_PHOTOS));
-  };
-
-  const saveCollection = async () => {
-    setBusy("Saving…");
+  const findItems = async () => {
+    setBusy("Finding items…");
     try {
-      const form = new FormData();
-      files.forEach((file) => form.append("photos", file));
-      Object.entries(place).forEach(([key, value]) => value.trim() && form.append(key, value.trim()));
-      const saved: Collection = await (await apiRequest("POST", "/api/collections", form)).json();
-      await invalidateCaptureQueries();
-      toast({
-        title: "Collection saved",
-        description: describeContext({ location: saved.location, container: saved.container ?? undefined }),
-        duration: 2500, // out of the way before the next shelf
-      });
-      clear();
-      onOpenChange(false);
-    } catch (error) {
-      fail("Could not save the collection", error);
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const findItems = async (saved: GroupView | null) => {
-    try {
-      let view = saved;
-      if (!view) {
-        setBusy("Saving photos…");
-        const session = await (await apiRequest("POST", "/api/capture-sessions", { title: "Group inventory" })).json();
-        const form = new FormData();
-        files.forEach((file) => form.append("photos", file));
-        (["location", "container"] as const).forEach((key) => place[key].trim() && form.append(key, place[key].trim()));
-        const uploaded = await (await apiRequest("POST", `/api/capture-sessions/${session.id}/batches`, form)).json();
-        // From here a retry reuses these photos instead of uploading them again
-        view = { batchId: uploaded.batch.id, context: uploaded.batch.context, photos: uploaded.photos, proposal: null, savedItems: [] };
-        rememberGroup(view.batchId);
-        setGroup(view);
-        void invalidateCaptureQueries();
-      }
-      setBusy("Finding items…");
-      showGroup(await (await apiRequest("POST", `/api/capture-batches/${view.batchId}/group-proposal`)).json());
+      showGroup(await (await apiRequest("POST", `/api/capture-batches/${batchId}/group-proposal`)).json());
       void invalidateCaptureQueries();
     } catch (error) {
       fail("Could not find items", error);
@@ -228,15 +144,15 @@ export function GroupInventoryDialog({ open, onOpenChange, batchId, identify }: 
       });
       const result: { items: InventoryItem[] } = await response.json();
       await invalidateCaptureQueries();
-      forgetGroup(group.batchId);
+      forgetDrafts(group.batchId);
       setSavedCount(result.items.length);
       setStep("done");
     } catch (error) {
       fail("Could not save items", error);
       if (error instanceof Error && error.message.includes("ALREADY_CONFIRMED")) {
         await invalidateCaptureQueries();
-        startOver();
-        onOpenChange(false);
+        forgetDrafts(group.batchId);
+        onClose();
       }
     } finally {
       setBusy(null);
@@ -247,15 +163,15 @@ export function GroupInventoryDialog({ open, onOpenChange, batchId, identify }: 
     setDrafts((current) => ({ ...current, [id]: { ...current[id], ...change } }));
 
   return (
-    <Dialog open={open} onOpenChange={close}>
+    <Dialog open onOpenChange={(next) => !next && !busy && onClose()}>
       <DialogContent className="top-2 flex max-h-[calc(100dvh-1rem)] max-w-lg translate-y-0 flex-col gap-3 p-4 sm:top-[50%] sm:translate-y-[-50%]" data-testid="dialog-group-inventory">
         <DialogHeader>
           <DialogTitle>
-            {step === "photograph" ? (group || (batchId && busy) ? "Identify items" : "Photograph a space") : step === "review" ? "Review the list" : `${count(savedCount)} saved`}
+            {step === "photos" ? "Identify items" : step === "review" ? "Review the list" : `${count(savedCount)} saved`}
           </DialogTitle>
           <DialogDescription>
-            {step === "photograph"
-              ? `1 to ${MAX_PHOTOS} photos of the same space from different angles.`
+            {step === "photos"
+              ? "AI lists what it sees for you to review. Nothing is saved until you say so."
               : step === "review"
                 ? `${included.length === items.length ? items.length === 1 ? "1 item is included" : `All ${count(items.length)} are included` : `${included.length} of ${count(items.length)} included`}. Remove any you don't want, then save.`
                 : "You can find them in your inventory."}
@@ -263,19 +179,7 @@ export function GroupInventoryDialog({ open, onOpenChange, batchId, identify }: 
         </DialogHeader>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-1">
-          {step === "photograph" && (
-            <PhotographStep
-              mode={mode}
-              onMode={setMode}
-              files={files}
-              savedPhotos={group?.photos ?? null}
-              place={place}
-              disabled={Boolean(busy)}
-              onAdd={addFiles}
-              onRemove={(index) => setFiles(files.filter((_, i) => i !== index))}
-              onPlace={setPlace}
-            />
-          )}
+          {step === "photos" && group && <PhotoStrip photos={group.photos} />}
 
           {step === "review" && group?.proposal && (
             <>
@@ -308,51 +212,20 @@ export function GroupInventoryDialog({ open, onOpenChange, batchId, identify }: 
         </div>
 
         <div className="flex shrink-0 gap-2 border-t pt-3">
-          {step === "photograph" && (
-            <>
-              {group && !identify && (
-                <Button variant="outline" onClick={startOver} disabled={Boolean(busy)} data-testid="button-group-restart">
-                  Start over
-                </Button>
-              )}
-              {mode === "collection" && !group ? (
-                <Button
-                  className="h-11 flex-1"
-                  onClick={saveCollection}
-                  disabled={Boolean(busy) || files.length === 0 || !place.location.trim()}
-                  data-testid="button-save-collection"
-                >
-                  {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                  {busy ?? (files.length > 0 && !place.location.trim() ? "Add a location to save" : "Save collection")}
-                </Button>
-              ) : (
-                <Button
-                  className="h-11 flex-1"
-                  onClick={() => findItems(group)}
-                  disabled={Boolean(busy) || (!group && files.length === 0)}
-                  data-testid="button-find-items"
-                >
-                  {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                  {busy ?? (group ? "Try again" : "Find items")}
-                </Button>
-              )}
-            </>
+          {step === "photos" && (
+            <Button className="h-11 flex-1" onClick={findItems} disabled={Boolean(busy)} data-testid="button-find-items">
+              {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {busy ?? "Try again"}
+            </Button>
           )}
           {step === "review" && (
-            <>
-              {!identify && (
-                <Button variant="outline" className="h-11" onClick={startOver} disabled={Boolean(busy)} data-testid="button-group-restart">
-                  Start over
-                </Button>
-              )}
-              <Button className="h-11 flex-1" onClick={save} disabled={Boolean(busy) || included.length === 0 || unnamed} data-testid="button-group-save">
-                {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
-                {busy ?? `Save ${count(included.length)}`}
-              </Button>
-            </>
+            <Button className="h-11 flex-1" onClick={save} disabled={Boolean(busy) || included.length === 0 || unnamed} data-testid="button-group-save">
+              {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
+              {busy ?? `Save ${count(included.length)}`}
+            </Button>
           )}
           {step === "done" && (
-            <Button className="h-11 flex-1" onClick={() => close(false)} data-testid="button-group-done">
+            <Button className="h-11 flex-1" onClick={onClose} data-testid="button-group-done">
               Done
             </Button>
           )}
@@ -362,149 +235,12 @@ export function GroupInventoryDialog({ open, onOpenChange, batchId, identify }: 
   );
 }
 
-const MODES: Array<{ mode: Mode; title: string; detail: string }> = [
-  { mode: "collection", title: "Save a collection", detail: "Photos and a location. No AI." },
-  { mode: "items", title: "Identify individual items", detail: "AI lists each thing to review." },
-];
-
-function PhotographStep(props: {
-  mode: Mode;
-  onMode: (mode: Mode) => void;
-  files: File[];
-  /** Set once uploaded; the photos can then no longer change */
-  savedPhotos: Photo[] | null;
-  place: Place;
-  disabled: boolean;
-  onAdd: (files: File[]) => void;
-  onRemove: (index: number) => void;
-  onPlace: (place: Place) => void;
-}) {
-  const { mode, onMode, files, savedPhotos, place, disabled, onAdd, onRemove, onPlace } = props;
-  const camera = useRef<HTMLInputElement>(null);
-  const library = useRef<HTMLInputElement>(null);
-  const locationInput = useRef<HTMLInputElement>(null);
-  const [previews, setPreviews] = useState<string[]>([]);
-  const { data: collections = [] } = useQuery<Collection[]>({ queryKey: COLLECTIONS_KEY });
-  const recent = recentLocations(collections).filter((location) => location !== place.location);
-
-  useEffect(() => {
-    const urls = files.map((file) => URL.createObjectURL(file));
-    setPreviews(urls);
-    return () => urls.forEach((url) => URL.revokeObjectURL(url));
-  }, [files]);
-
-  const picked = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const chosen = Array.from(event.target.files ?? []);
-    event.target.value = ""; // allows the same photo to be picked again after removal
-    if (chosen.length) onAdd(chosen);
-  };
-
-  if (savedPhotos) {
-    return (
-      <div className="space-y-2">
-        <PhotoStrip photos={savedPhotos} />
-        <p className="text-sm text-muted-foreground">These photos are saved.</p>
-      </div>
-    );
-  }
-
-  const full = files.length >= MAX_PHOTOS;
-  // Listing JPEG makes iPhones convert HEIC photos
-  const accept = "image/jpeg,image/png,image/webp";
-  const field = (key: keyof Place, label: string, placeholder: string, maxLength: number) => (
-    <div className="space-y-1">
-      <Label htmlFor={`group-${key}`}>{label}</Label>
-      <Input
-        id={`group-${key}`}
-        ref={key === "location" ? locationInput : undefined}
-        className="text-base"
-        placeholder={placeholder}
-        maxLength={maxLength}
-        value={place[key]}
-        disabled={disabled}
-        onChange={(event) => onPlace({ ...place, [key]: event.target.value })}
-        data-testid={`input-group-${key}`}
-      />
-    </div>
-  );
-  return (
-    <>
-      <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="What to save">
-        {MODES.map((option) => (
-          <button
-            key={option.mode}
-            type="button"
-            role="radio"
-            aria-checked={mode === option.mode}
-            disabled={disabled}
-            onClick={() => onMode(option.mode)}
-            className={cn("rounded-md border-2 p-2 text-left text-sm", mode === option.mode ? "border-primary bg-primary/5" : "border-border")}
-            data-testid={`mode-${option.mode}`}
-          >
-            <span className="block font-medium">{option.title}</span>
-            <span className="block text-xs text-muted-foreground">{option.detail}</span>
-          </button>
-        ))}
-      </div>
-      <input ref={camera} type="file" accept={accept} capture="environment" className="hidden" onChange={picked} data-testid="input-group-camera" />
-      <input ref={library} type="file" accept={accept} multiple className="hidden" onChange={picked} data-testid="input-group-files" />
-      <div className="grid grid-cols-2 gap-2">
-        <Button className="h-14" onClick={() => camera.current?.click()} disabled={disabled || full} data-testid="button-group-camera">
-          <Camera className="mr-2 h-5 w-5" /> Take photo
-        </Button>
-        <Button variant="outline" className="h-14" onClick={() => library.current?.click()} disabled={disabled || full} data-testid="button-group-library">
-          <Images className="mr-2 h-5 w-5" /> Choose
-        </Button>
-      </div>
-      {previews.length > 0 && (
-        <div className="grid grid-cols-4 gap-2" data-testid="group-previews">
-          {previews.map((url, index) => (
-            <div key={url} className="relative aspect-square overflow-hidden rounded-md border">
-              <img src={url} alt={`Angle ${index + 1}`} className="h-full w-full object-cover" />
-              <button
-                type="button"
-                className="absolute right-0 top-0 rounded-bl-md bg-black/60 p-1.5 text-white"
-                onClick={() => onRemove(index)}
-                disabled={disabled}
-                aria-label={`Remove photo ${index + 1}`}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-      {field("location", mode === "collection" ? "Location" : "Location (optional)", "Lake Street / Living room / Shelf 1", 120)}
-      {recent.length > 0 && (
-        <div className="flex flex-wrap gap-2" data-testid="recent-locations">
-          {recent.map((location) => (
-            <button
-              key={location}
-              type="button"
-              disabled={disabled}
-              className="rounded-full border px-3 py-1.5 text-left text-xs"
-              onClick={() => {
-                onPlace({ ...place, location });
-                locationInput.current?.focus(); // ready to change just the last part
-              }}
-            >
-              {location}
-            </button>
-          ))}
-        </div>
-      )}
-      {mode === "collection" && field("description", "Description (optional)", "e.g. Travel books and maps", 300)}
-      {field("container", "Container ID (optional)", "e.g. BIN-014", 60)}
-    </>
-  );
-}
-
 function PhotoStrip({ photos }: { photos: Photo[] }) {
   return (
     <div className="flex gap-2">
       {photos.map((photo, index) => (
         <a key={photo.id} href={photo.objectPath} target="_blank" rel="noreferrer" className="w-16">
-          <img src={photo.objectPath} alt={`Photo ${index + 1}`} className="aspect-square w-full rounded-md border object-cover" />
+          <img src={smallPhoto(photo.objectPath)} alt={`Photo ${index + 1}`} className="aspect-square w-full rounded-md border object-cover" />
         </a>
       ))}
     </div>

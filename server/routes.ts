@@ -19,7 +19,8 @@ import { z } from "zod";
 import { photoCropSchema } from "../shared/schema";
 import { GroupInventoryError } from "./groupInventoryService";
 import { GroupPhotosError } from "./itemService";
-import { InvalidPhotoError, SessionNotFoundError } from "./photoService";
+import { CollectionNotFoundError, InvalidPhotoError, SessionNotFoundError } from "./photoService";
+import { PreviewService } from "./previews";
 import { wrap, ApiError } from "./errors";
 import { validateUploadedFile } from "./fileValidation";
 import { logAIError, publicAIReason } from "./aiErrors";
@@ -149,6 +150,7 @@ export async function registerRoutes(
 ): Promise<Server> {
   const { groupInventoryService, itemService, objectStorage, photoService, storage } = services;
   const auth = createAuthMiddleware();
+  const previews = new PreviewService(objectStorage);
   const loginRateLimit = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     max: 20,
@@ -483,6 +485,33 @@ export async function registerRoutes(
     })
   );
 
+  // PATCH /api/collections/:id - correct its location, container, or description; photos never change
+  app.patch(
+    "/api/collections/:id",
+    wrap(async (req, res) => {
+      const id = z.string().uuid().safeParse(req.params.id);
+      if (!id.success) throw new ApiError(404, "NOT_FOUND", "Collection not found");
+      const body = createCollectionBody.partial().strict().safeParse(req.body ?? {});
+      if (!body.success) {
+        throw new ApiError(400, "INVALID_COLLECTION", body.error.issues[0]?.message ?? "Invalid collection");
+      }
+      try {
+        res.json(await photoService.updateCollection(id.data, body.data));
+      } catch (err) {
+        if (err instanceof CollectionNotFoundError) throw new ApiError(404, "NOT_FOUND", err.message);
+        throw err;
+      }
+    })
+  );
+
+  // GET /api/places - locations and container IDs in use, for suggestions
+  app.get(
+    "/api/places",
+    wrap(async (_req, res) => {
+      res.json(await photoService.listPlaces());
+    })
+  );
+
   // ============================================================
   // Group inventory: several items from one batch of up to four photos
   // ============================================================
@@ -627,6 +656,12 @@ export async function registerRoutes(
     "/objects/:objectPath(*)",
     auth.requireAuth,
     wrap(async (req, res) => {
+      // ?size=small is a smaller copy for browsing; without it, always the untouched original
+      const preview = req.query.size === "small" ? await previews.small(req.path) : null;
+      if (preview) {
+        res.set({ "Content-Type": "image/webp", "Cache-Control": "private, max-age=86400" });
+        return res.send(preview);
+      }
       await objectStorage.download(req.path, res);
     })
   );

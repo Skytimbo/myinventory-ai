@@ -4,6 +4,7 @@ import path from "path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import OpenAI from "openai";
 import request from "supertest";
+import sharp from "sharp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { verifyBackupArchive } from "../../scripts/restore-verify-archive";
 import { DEFAULT_MODEL_CONFIG } from "../aiModels";
@@ -452,6 +453,102 @@ describe("collections", () => {
     expect((await list(api))[0].items).toHaveLength(1);
   });
 
+  it("corrects the details without touching photos, their order, or the AI's list", async () => {
+    const { api, services, sent } = await setup(() => answers.similarObjects);
+    const { id, photos, savedAt } = (await post(api, [2, 1], { location: "Garge", container: "BIN-1", description: "Mugs" }).expect(201)).body as Collection;
+    await api.post(`/api/capture-batches/${id}/group-proposal`).expect(200);
+    const edit = (change: object) => api.patch(`/api/collections/${id}`).send(change);
+
+    const edited = (await edit({ location: " Garage ", container: "" }).expect(200)).body as Collection;
+    expect(edited).toEqual({ id, photos, savedAt, location: "Garage", container: null, description: "Mugs", items: [], identification: "proposed" });
+    expect((await list(api))[0]).toEqual(edited);
+    expect((await services.objectStorage.read(photos[0].objectPath)).equals(jpeg(2))).toBe(true);
+    const { proposal, context } = (await api.get(`/api/capture-batches/${id}/group`)).body;
+    expect(context).toEqual({ location: "Garage" });
+    expect(proposal.items).toHaveLength(2);
+    expect(sent).toHaveLength(1);
+
+    await edit({ location: " " }).expect(400);
+    await edit({ photoIds: [] }).expect(400);
+    await api.patch("/api/collections/00000000-0000-4000-8000-000000000000").send({ location: "X" }).expect(404);
+    expect((await list(api))[0]).toEqual(edited);
+  });
+
+  it("moves items made from a collection with it, except any the owner placed elsewhere", async () => {
+    const { api, storage } = await setup(() => answers.similarObjects);
+    const { id } = (await post(api, [1, 2], { location: "Garge", container: "BIN-1" }).expect(201)).body as Collection;
+    const { proposal } = (await api.post(`/api/capture-batches/${id}/group-proposal`)).body;
+    const { items } = (await api.post(`/api/capture-batches/${id}/group-items`).send({ items: keep(proposal) }).expect(201)).body;
+    await api.patch(`/api/items/${items[0].id}`).send({ fields: { location: "Kitchen" } }).expect(200);
+    await api.patch(`/api/collections/${id}`).send({ location: "Garage" }).expect(200);
+    expect((await storage.getItem(items[0].id))!.location).toBe("Kitchen");
+    expect(await storage.getItem(items[1].id)).toMatchObject({ location: "Garage › BIN-1", userAssertions: { location: { source: "batch_context" } } });
+  });
+
+  it("lists places in use, latest first, once each, with every container's last location", async () => {
+    const { api, storage } = await setup(() => answers.similarObjects);
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-30T12:00:00Z") });
+    try {
+      const next = () => vi.setSystemTime(Date.now() + 60_000);
+      const first = (await post(api, [1], { location: "Attic", container: "BIN-1" })).body as Collection;
+      next();
+      await post(api, [2], { location: "Garage", container: "bin-1" });
+      next();
+      await post(api, [3], { location: "garage" });
+      next();
+      // PostgreSQL's own timestamp format
+      await storage.createItem({ name: "Lamp", description: "", category: "Other", imageUrl: "/objects/items/a.jpg", barcodeData: "x", location: "Shed › Tray" });
+      expect((await api.get("/api/places").expect(200)).body).toEqual({
+        locations: ["Shed", "garage", "Attic"],
+        containers: [{ id: "Tray", location: "Shed" }, { id: "bin-1", location: "Garage" }],
+      });
+      // A correction counts as the latest use
+      next();
+      await api.patch(`/api/collections/${first.id}`).send({ location: "Loft" }).expect(200);
+      expect((await api.get("/api/places")).body.containers[0]).toEqual({ id: "BIN-1", location: "Loft" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("serves a small upright copy for browsing and leaves the original and the backup alone", async () => {
+    const { api, services } = await setup(() => answers.similarObjects);
+    // Stored sideways with a rotation tag, as phones do
+    const original = await sharp({ create: { width: 2000, height: 1000, channels: 3, background: "#2f5fa8" } })
+      .withMetadata({ orientation: 6 }).jpeg({ quality: 95 }).toBuffer();
+    const { photos } = (await api.post("/api/collections").field("location", "Garage").attach("photos", original, "phone.jpg").attach("photos", jpeg(1), "unreadable.jpg").expect(201)).body as Collection;
+    const read = vi.spyOn(services.objectStorage, "read");
+    const get = (path: string) => api.get(path).buffer(true).parse((res, done) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      res.on("end", () => done(null, Buffer.concat(chunks)));
+    });
+
+    const small = await get(`${photos[0].objectPath}?size=small`).expect(200).expect("Content-Type", /webp/);
+    expect(await sharp(small.body).metadata()).toMatchObject({ format: "webp", width: 600, height: 1200 });
+    expect((await sharp(small.body).metadata()).exif).toBeUndefined();
+    expect(small.body.length).toBeLessThan(original.length);
+
+    read.mockClear();
+    expect((await get(`${photos[0].objectPath}?size=small`)).body.equals(small.body)).toBe(true);
+    expect(read).not.toHaveBeenCalledWith(photos[0].objectPath);
+
+    expect((await get(photos[0].objectPath).expect(200)).body.equals(original)).toBe(true);
+    // One that can't be shrunk is served as it is
+    expect((await get(`${photos[1].objectPath}?size=small`).expect(200)).body.equals(jpeg(1))).toBe(true);
+
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "preview-backup-"));
+    try {
+      (services.objectStorage as FakeObjectStorageService).setLocalStorageDir(path.join(dir, "source"));
+      const archivePath = path.join(dir, "backup.tar.gz");
+      await fs.writeFile(archivePath, (await get("/api/backup").expect(200)).body);
+      const { manifest } = await verifyBackupArchive({ archivePath, restoreUploadsDir: path.join(dir, "restored") });
+      expect(manifest.images.map((image) => image.objectPath).sort()).toEqual(photos.map((photo) => photo.objectPath).sort());
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("leaves ordinary groups and batches out of the list", async () => {
     const { api, capture } = await setup(() => answers.similarObjects);
     await capture(2, { location: "Garage" });
@@ -500,6 +597,9 @@ describe("collections", () => {
       const saved = await photos.createCollection([3, 1, 2].map((n) => ({ buffer: jpeg(n), originalFilename: `${n}.jpg` })), { location: SHELF, description: "Books" });
       const find = async () => (await photos.listCollections()).find((collection) => collection.id === saved.id);
       expect(await find()).toEqual(saved);
+      const moved = await photos.updateCollection(saved.id, { location: `Moved ${saved.id}`, container: `BOX ${saved.id}` });
+      expect(moved).toEqual({ ...saved, location: `Moved ${saved.id}`, container: `BOX ${saved.id}` });
+      expect((await photos.listPlaces()).containers).toContainEqual({ id: `BOX ${saved.id}`, location: `Moved ${saved.id}` });
 
       const { proposal } = await groups.propose(saved.id);
       const { items } = await groups.confirm(saved.id, keep(proposal!));

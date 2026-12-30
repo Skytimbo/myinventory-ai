@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest } from "@/lib/queryClient";
+import { smallPhoto } from "@/lib/photoBox";
 import { cn } from "@/lib/utils";
 import {
   ALL_PHOTOS_KEY,
@@ -104,7 +105,7 @@ export function PhotoTray() {
               title={[photo.originalFilename, photo.sessionTitle, describeContext(photo.context)].filter(Boolean).join("\n")}
               data-testid={`photo-${photo.id}`}
             >
-              <img src={photo.objectPath} alt={photo.originalFilename ?? "Captured photo"} loading="lazy" className="h-full w-full object-cover" />
+              <img src={smallPhoto(photo.objectPath)} alt={photo.originalFilename ?? "Captured photo"} loading="lazy" className="h-full w-full object-cover" />
               {isSelected && (
                 <span className="absolute top-1 right-1 rounded-full bg-primary p-0.5 text-primary-foreground">
                   <Check className="w-3 h-3" />

@@ -1,9 +1,11 @@
 # Group inventory and collections
 
-**Photograph a space** takes up to four photos of one place or group, then offers two choices. **Status: local testing only. Not released.**
+**Status: local testing only. Not released.** One **Add** button asks what is being photographed, then takes up to four views of it:
 
-- **Save a collection** (default): the photos and a location, as one record. No AI and no items.
-- **Identify individual items**: photograph, review, save, as described below.
+- **A space or collection** (default): saved together with a location as one record. No AI, no items, and no values, unless the owner taps **Save and identify objects**, which saves the collection first and then starts the review described below.
+- **An individual item**: one inventory entry through the existing `POST /api/items` workflow, with single-item identification and valuation. AI runs on saving unless the owner unticks it; the choice is remembered.
+
+A link in the same dialog leads to the older upload of many photos to sort later.
 
 ## Collections
 
@@ -13,13 +15,27 @@
 - Collections can be searched by location, description, and container ID, or browsed by any part of a location. `Lake Street / Living room / Shelf 1` is free text; ` / ` separates its parts.
 - Its photos count as filed, so they are not in Unsorted photos.
 - Items can be identified later from the same photos, using the workflow below. The collection stays, and lists them.
-- Not built yet: editing or deleting a collection, or adding photos to one.
+- **Edit details** corrects the location, container ID, or description. Photos, their order, and any AI list are untouched. Items made from the collection follow it to the new place, unless the owner gave them a location of their own.
+- Not built yet: deleting a collection, or adding photos to one.
+
+## Locations and container IDs
+
+- Both are free text with suggestions from everything saved before, latest first (`GET /api/places`). There is no separate table of places.
+- Text that differs from a saved entry only in capitals or spacing is saved with the existing spelling. A nearer guess, such as `bin 14` for `BIN-014`, is only offered, never assumed.
+- Choosing a known container fills in its last location if the location is empty or was filled in the same way. Otherwise the last location is offered.
+
+## Photos and previews
+
+- Up to 10 MB per photo; JPEG, PNG, or WebP. A photo that can't be added is named with the reason. Nothing is shrunk or converted to fit.
+- Originals are stored and served byte for byte. `?size=small` on an `/objects/` path returns a WebP copy, 600 pixels on its shorter side, for lists and cards (`server/previews.ts`).
+- Small copies are made on first view, without location data, and kept under `previews/` in the uploads folder. They are not in backups and can be deleted at any time. A photo that can't be shrunk is served as it is.
+- The collection gallery, full-size links, item crops, and AI requests use originals.
 
 ## Identifying items
 
-1. **Photograph.** The photos become an ordinary capture batch, with location and container entered once.
+1. **Photograph.** The photos are saved as a collection.
 2. **Review.** One request to the identification model (GPT-6.1 Terra by default) returns a list of proposed objects, each with its own cropped picture. Everything is included to begin with. Correct names, fix pictures, or remove items.
-3. **Save.** Only now are items created, each linked to the photos that show it. Closing the list early keeps it; the home page then offers **Resume unfinished group**. A list started from a collection is resumed from that collection.
+3. **Save.** Only now are items created, each linked to the photos that show it. Closing the list early keeps it; its collection then shows **Items to review**.
 
 ## Rules
 
@@ -38,6 +54,8 @@
 
 - `GET /api/collections`: saved collections with photos and linked items, newest first.
 - `POST /api/collections`: saves 1 to 4 photos with `location`, and optional `description` and `container`. Never runs AI.
+- `PATCH /api/collections/:id`: corrects `location`, `container`, or `description`.
+- `GET /api/places`: locations and container IDs in use, for suggestions.
 - `GET /api/capture-batches/:id/group`: photos, proposal, and saved items. Never runs AI.
 - `POST /api/capture-batches/:id/group-proposal`: proposes items, or returns the stored proposal.
 - `POST /api/capture-batches/:id/group-items`: creates the confirmed items.

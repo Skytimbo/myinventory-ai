@@ -89,7 +89,7 @@ export function BatchCaptureDialog({ open, onOpenChange }: BatchCaptureDialogPro
     <Dialog open={open} onOpenChange={(next) => !uploading && onOpenChange(next)}>
       <DialogContent className="max-w-lg" data-testid="dialog-batch-capture">
         <DialogHeader>
-          <DialogTitle>Batch capture</DialogTitle>
+          <DialogTitle>Photos to sort later</DialogTitle>
           <DialogDescription>
             Add many photos at once. Nothing is identified yet; photos wait in Unsorted. Context is optional.
           </DialogDescription>

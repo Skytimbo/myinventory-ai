@@ -1,25 +1,36 @@
 import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Images, Sparkles } from "lucide-react";
+import { ChevronLeft, ChevronRight, Images, Loader2, Pencil, Sparkles } from "lucide-react";
 import type { Collection, Photo } from "@shared/schema";
+import { DescriptionField } from "@/components/AddDialog";
 import { GroupInventoryDialog } from "@/components/GroupInventoryDialog";
+import { PlaceFields } from "@/components/PlaceFields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { COLLECTIONS_KEY } from "@/lib/captureQueries";
+import { useToast } from "@/hooks/use-toast";
+import { COLLECTIONS_KEY, invalidateCaptureQueries } from "@/lib/captureQueries";
 import { inPlace, matchesCollection, places } from "@/lib/collections";
+import { smallPhoto } from "@/lib/photoBox";
+import { apiErrorMessage, apiRequest } from "@/lib/queryClient";
 
 /** Shown before "Show all", so items below stay within reach */
 const FIRST = 6;
 
+interface CollectionsProps {
+  openId: string | null;
+  onOpen: (id: string | null) => void;
+  /** The open collection's items are being found or reviewed */
+  identifying: boolean;
+  onIdentifying: (identifying: boolean) => void;
+}
+
 /** Saved collections: find one by place, description or container, and look through its photos */
-export function Collections() {
+export function Collections({ openId, onOpen, identifying, onIdentifying }: CollectionsProps) {
   const { data: collections = [] } = useQuery<Collection[]>({ queryKey: COLLECTIONS_KEY });
   const [query, setQuery] = useState("");
   const [place, setPlace] = useState("");
   const [showAll, setShowAll] = useState(false);
-  const [openId, setOpenId] = useState<string | null>(null);
-  const [identifying, setIdentifying] = useState(false);
 
   if (collections.length === 0) return null;
 
@@ -63,11 +74,11 @@ export function Collections() {
             key={collection.id}
             type="button"
             className="flex min-w-0 flex-col items-stretch justify-start overflow-hidden rounded-lg border text-left"
-            onClick={() => setOpenId(collection.id)}
+            onClick={() => onOpen(collection.id)}
             data-testid={`collection-${collection.id}`}
           >
             <span className="relative block aspect-[4/3] w-full shrink-0 bg-muted">
-              <img src={collection.photos[0]?.objectPath} alt="" loading="lazy" className="h-full w-full object-cover" />
+              <img src={collection.photos[0] && smallPhoto(collection.photos[0].objectPath)} alt="" loading="lazy" className="h-full w-full object-cover" />
               <span className="absolute right-1 top-1 flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-xs text-white">
                 <Images className="h-3 w-3" /> {collection.photos.length}
               </span>
@@ -75,6 +86,7 @@ export function Collections() {
             <span className="block space-y-0.5 p-2 text-sm">
               <span className="block break-words font-medium">{collection.location}</span>
               {collection.container && <span className="block break-words text-muted-foreground">{collection.container}</span>}
+              {collection.identification === "proposed" && <span className="block font-medium text-primary">Items to review</span>}
               {collection.description && <span className="line-clamp-2 break-words text-muted-foreground">{collection.description}</span>}
             </span>
           </button>
@@ -87,16 +99,17 @@ export function Collections() {
       )}
 
       {opened && !identifying && (
-        <CollectionDialog collection={opened} onClose={() => setOpenId(null)} onIdentify={() => setIdentifying(true)} />
+        <CollectionDialog collection={opened} onClose={() => onOpen(null)} onIdentify={() => onIdentifying(true)} />
       )}
       {opened && identifying && (
-        <GroupInventoryDialog open identify batchId={opened.id} onOpenChange={(open) => !open && setIdentifying(false)} />
+        <GroupInventoryDialog key={opened.id} batchId={opened.id} onClose={() => onIdentifying(false)} />
       )}
     </section>
   );
 }
 
 function CollectionDialog({ collection, onClose, onIdentify }: { collection: Collection; onClose: () => void; onIdentify: () => void }) {
+  const [editing, setEditing] = useState(false);
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="flex max-h-[calc(100dvh-1rem)] max-w-2xl flex-col gap-3 overflow-y-auto p-4" data-testid="dialog-collection">
@@ -106,6 +119,13 @@ function CollectionDialog({ collection, onClose, onIdentify }: { collection: Col
             {[collection.container, collection.description].filter(Boolean).join(" · ") || `Saved ${new Date(collection.savedAt).toLocaleDateString()}`}
           </DialogDescription>
         </DialogHeader>
+        {editing ? (
+          <EditForm collection={collection} onDone={() => setEditing(false)} />
+        ) : (
+          <button type="button" className="flex items-center self-start py-1 text-sm font-medium text-primary" onClick={() => setEditing(true)} data-testid="button-edit-collection">
+            <Pencil className="mr-1 h-4 w-4" /> Edit details
+          </button>
+        )}
         <Gallery photos={collection.photos} />
         {collection.items.length > 0 && (
           <div className="text-sm" data-testid="collection-items">
@@ -115,7 +135,7 @@ function CollectionDialog({ collection, onClose, onIdentify }: { collection: Col
             </ul>
           </div>
         )}
-        {collection.identification !== "saved" && (
+        {!editing && collection.identification !== "saved" && (
           <Button variant="outline" className="h-11 shrink-0" onClick={onIdentify} data-testid="button-identify-collection">
             <Sparkles className="mr-2 h-4 w-4" />
             {collection.identification === "proposed" ? "Continue reviewing items" : "Identify individual items with AI"}
@@ -123,6 +143,48 @@ function CollectionDialog({ collection, onClose, onIdentify }: { collection: Col
         )}
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Corrects the place or description. The photos can't be changed here. */
+function EditForm({ collection, onDone }: { collection: Collection; onDone: () => void }) {
+  const { toast } = useToast();
+  const [saving, setSaving] = useState(false);
+  const [details, setDetails] = useState({
+    location: collection.location,
+    container: collection.container ?? "",
+    description: collection.description ?? "",
+  });
+  const save = async () => {
+    setSaving(true);
+    try {
+      await apiRequest("PATCH", `/api/collections/${collection.id}`, details);
+      await invalidateCaptureQueries();
+      onDone();
+    } catch (error) {
+      toast({ title: "Could not save changes", description: apiErrorMessage(error, "Check your connection and try again."), variant: "destructive" });
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="space-y-3 rounded-md border p-3" data-testid="form-edit-collection">
+      <PlaceFields
+        place={details}
+        onPlace={setDetails}
+        disabled={saving}
+        before={{ location: collection.location, container: collection.container ?? "" }}
+      />
+      <DescriptionField value={details.description} disabled={saving} onChange={(description) => setDetails({ ...details, description })} />
+      {collection.identification === "saved" && (
+        <p className="text-xs text-muted-foreground">Items identified here move with it, unless you gave them another location.</p>
+      )}
+      <div className="flex gap-2">
+        <Button variant="outline" className="h-11" onClick={onDone} disabled={saving}>Cancel</Button>
+        <Button className="h-11 flex-1" onClick={save} disabled={saving || !details.location.trim()} data-testid="button-save-details">
+          {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />} Save changes
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -147,7 +209,14 @@ function Gallery({ photos }: { photos: Photo[] }) {
         >
           {photos.map((photo, index) => (
             <a key={photo.id} href={photo.objectPath} target="_blank" rel="noreferrer" className="w-full shrink-0 snap-center [scroll-snap-stop:always]">
-              <img src={photo.objectPath} alt={`View ${index + 1} of ${photos.length}`} className="h-[55dvh] w-full object-contain" />
+              <img
+                src={photo.objectPath}
+                alt={`View ${index + 1} of ${photos.length}`}
+                loading={index < 2 ? "eager" : "lazy"}
+                className="h-[55dvh] w-full bg-contain bg-center bg-no-repeat object-contain"
+                // The small copy shows until the original arrives
+                style={{ backgroundImage: `url("${smallPhoto(photo.objectPath)}")` }}
+              />
             </a>
           ))}
         </div>

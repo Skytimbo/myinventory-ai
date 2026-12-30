@@ -22,11 +22,12 @@ export const ALL_PHOTOS_KEY = ["/api/photos"];
 export const SESSIONS_KEY = ["/api/capture-sessions"];
 export const ITEMS_KEY = ["/api/items"];
 export const COLLECTIONS_KEY = ["/api/collections"];
+export const PLACES_KEY = ["/api/places"];
 
 /** Refresh everything a capture or item change can affect */
 export function invalidateCaptureQueries(): Promise<unknown> {
   return Promise.all(
-    [UNSORTED_PHOTOS_KEY, ALL_PHOTOS_KEY, SESSIONS_KEY, ITEMS_KEY, COLLECTIONS_KEY].map((queryKey) =>
+    [UNSORTED_PHOTOS_KEY, ALL_PHOTOS_KEY, SESSIONS_KEY, ITEMS_KEY, COLLECTIONS_KEY, PLACES_KEY].map((queryKey) =>
       queryClient.invalidateQueries({ queryKey })
     )
   );

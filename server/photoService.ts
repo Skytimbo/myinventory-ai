@@ -12,6 +12,7 @@
 
 import { createHash, randomUUID } from "crypto";
 import type { BatchContext, CaptureBatch, CaptureSession, Collection, Photo, PhotoSource } from "@shared/schema";
+import { joinPlace, placeKey, splitPlace, type KnownPlaces } from "@shared/places";
 import { getMimeTypeFromBuffer } from "./fileValidation";
 import type { IObjectStorage } from "./objectStorage";
 import type { IStorage } from "./storage";
@@ -56,6 +57,13 @@ export class SessionNotFoundError extends Error {
   }
 }
 
+export class CollectionNotFoundError extends Error {
+  constructor() {
+    super("Collection not found");
+    this.name = "CollectionNotFoundError";
+  }
+}
+
 export class InvalidPhotoError extends Error {
   constructor(filename: string | null | undefined) {
     super(`${filename || "A file"} is not a supported image (JPEG, PNG, or WebP).`);
@@ -85,6 +93,11 @@ function assertImages(files: IncomingPhoto[]): void {
     const mime = getMimeTypeFromBuffer(file.buffer);
     if (!mime || !EXTENSIONS[mime]) throw new InvalidPhotoError(file.originalFilename);
   }
+}
+
+/** Timestamps are ISO, or PostgreSQL's own format on rows it dated itself */
+function time(value: string): number {
+  return Date.parse(value) || Date.parse(value.replace(" ", "T").replace(/([+-]\d\d)$/, "$1:00")) || 0;
 }
 
 export class PhotoService {
@@ -267,6 +280,76 @@ export class PhotoService {
         };
       })
       .sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  }
+
+  /**
+   * Correct a collection's place or description. Its photos, their order, and
+   * any AI list are untouched. Items made from it follow it to the new place,
+   * unless the owner gave them a location of their own.
+   */
+  async updateCollection(
+    id: string,
+    change: { location?: string; container?: string; description?: string }
+  ): Promise<Collection> {
+    const batch = await this.storage.getCaptureBatch(id);
+    const record = batch?.context.collection;
+    if (!batch || !record) throw new CollectionNotFoundError();
+    const now = new Date().toISOString();
+    const before = joinPlace(batch.context);
+    const place = {
+      location: change.location ?? batch.context.location,
+      container: (change.container ?? batch.context.container) || undefined,
+    };
+    await this.storage.updateBatchContext(id, {
+      ...batch.context,
+      ...place,
+      collection: { ...record, description: (change.description ?? record.description) || undefined, updatedAt: now },
+    });
+
+    const after = joinPlace(place);
+    if (after !== before) {
+      for (const item of await this.storage.getItems()) {
+        const follows =
+          item.identification?.group?.batchId === id &&
+          item.location === before &&
+          item.userAssertions?.location?.source === "batch_context";
+        if (!follows) continue;
+        await this.storage.updateItem(item.id, {
+          location: after,
+          userAssertions: { ...item.userAssertions, location: { source: "batch_context", assertedAt: now } },
+        });
+      }
+    }
+    return (await this.listCollections()).find((collection) => collection.id === id)!;
+  }
+
+  /** Places and containers already in use, most recent first, one spelling each */
+  async listPlaces(): Promise<KnownPlaces> {
+    const [snapshot, items] = await Promise.all([this.storage.getEvidenceSnapshot(), this.storage.getItems()]);
+    const used = [
+      ...snapshot.batches.map(({ context, createdAt }) => ({
+        location: context.location ?? "",
+        container: context.container ?? "",
+        at: time(context.collection?.updatedAt ?? context.collection?.savedAt ?? createdAt),
+      })),
+      ...items.map((item) => ({
+        ...splitPlace(item.location ?? ""),
+        at: time(item.userAssertions?.location?.assertedAt ?? item.createdAt),
+      })),
+    ].sort((a, b) => b.at - a.at);
+
+    const locations = new Map<string, string>();
+    const containers = new Map<string, { id: string; location: string | null }>();
+    for (const { location, container } of used) {
+      const key = placeKey(location);
+      if (key && !locations.has(key)) locations.set(key, location.trim());
+      const containerKey = placeKey(container);
+      if (!containerKey) continue;
+      const known = containers.get(containerKey);
+      if (!known) containers.set(containerKey, { id: container.trim(), location: location.trim() || null });
+      else if (!known.location) known.location = location.trim() || null;
+    }
+    return { locations: Array.from(locations.values()), containers: Array.from(containers.values()) };
   }
 
   async listSessions(): Promise<SessionSummary[]> {

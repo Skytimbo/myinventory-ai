@@ -1,29 +1,13 @@
 import type { GroupProposalItem, PhotoCrop } from "@shared/schema";
 
-/** Unfinished groups, oldest first, so closing the list or the page loses nothing */
-const RESUME_KEY = "groupInventoryBatch";
-const unfinishedGroups = () => (localStorage.getItem(RESUME_KEY) ?? "").split(",").filter(Boolean);
 const draftsKey = (batchId: string) => `groupDrafts:${batchId}`;
-
-/** The most recent unfinished group */
-export const unfinishedGroup = () => unfinishedGroups().at(-1) ?? null;
-
-export function rememberGroup(batchId: string): void {
-  localStorage.setItem(RESUME_KEY, [...unfinishedGroups().filter((id) => id !== batchId), batchId].join(","));
-}
-
-/** Once saved or abandoned; also drops corrections in progress */
-export function forgetGroup(batchId: string): void {
-  const rest = unfinishedGroups().filter((id) => id !== batchId);
-  if (rest.length) localStorage.setItem(RESUME_KEY, rest.join(","));
-  else localStorage.removeItem(RESUME_KEY);
-  localStorage.removeItem(draftsKey(batchId));
-}
 
 /** The owner's corrections in progress survive closing the list */
 export function storeDrafts(batchId: string, drafts: Record<string, unknown>): void {
   localStorage.setItem(draftsKey(batchId), JSON.stringify(drafts));
 }
+
+export const forgetDrafts = (batchId: string) => localStorage.removeItem(draftsKey(batchId));
 
 export function storedDrafts(batchId: string): Record<string, object> {
   try {

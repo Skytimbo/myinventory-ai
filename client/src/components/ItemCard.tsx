@@ -20,6 +20,7 @@ import { ItemEditDialog } from "@/components/ItemEditDialog";
 import { apiRequest } from "@/lib/queryClient";
 import { invalidateCaptureQueries } from "@/lib/captureQueries";
 import { CroppedPhoto } from "@/components/CroppedPhoto";
+import { smallPhoto } from "@/lib/photoBox";
 import { ValueSummary } from "@/components/ValueSummary";
 import JsBarcode from "jsbarcode";
 
@@ -95,6 +96,8 @@ export function ItemCard({
 
   // Multi-image support (PRD 0004) - use imageUrls[0] if available, fallback to imageUrl
   const primaryImageUrl = item.imageUrls?.[0] || item.imageUrl;
+  const box = item.identification?.group?.picture?.box;
+  const cardImageUrl = box ? primaryImageUrl : smallPhoto(primaryImageUrl);
   const imageCount = item.imageUrls?.length || 1;
   const hasMultipleImages = imageCount > 1;
 
@@ -134,8 +137,8 @@ export function ItemCard({
         {/* Only render img when not in error state */}
         {!imageError && (
           <CroppedPhoto
-            box={item.identification?.group?.picture?.box}
-            src={`${primaryImageUrl}?rev=${imageRevision}`}
+            box={box}
+            src={`${cardImageUrl}${cardImageUrl.includes("?") ? "&" : "?"}rev=${imageRevision}`}
             alt={item.name || 'Item image'}
             loading="lazy"
             onLoad={() => {

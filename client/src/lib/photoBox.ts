@@ -1,6 +1,9 @@
 import type { CSSProperties } from "react";
 import type { PhotoBox } from "@shared/schema";
 
+/** A smaller copy for browsing. Crops and close looks use the original, which stays sharp when enlarged. */
+export const smallPhoto = (objectPath: string) => (objectPath.startsWith("/objects/") ? `${objectPath}?size=small` : objectPath);
+
 /** Space kept around an object, as a share of its longer side */
 const MARGIN = 0.08;
 const MIN_SIDE = 0.03;
