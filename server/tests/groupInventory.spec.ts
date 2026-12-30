@@ -105,6 +105,15 @@ describe("parseGroupIdentification", () => {
     expect(items[0]).not.toHaveProperty("price");
   });
 
+  it("reads boxes per photo, clamps them to the photo, and drops unusable ones", () => {
+    const [item] = parseGroupIdentification(answers.locatedObject, 3).items;
+    expect(item.photoIndexes).toEqual([1, 0, 2]);
+    expect(item.boxes).toEqual([null, { left: 0.1, top: 0.2, width: 0.2, height: 0.8 }, null]);
+    for (const boxes of [undefined, null, "x", [], { "1": "x" }, { "1": [1, 2, 3] }, { "1": [0, 0, null, 9] }]) {
+      expect(parseGroupIdentification({ items: [{ name: "A", photos: [1], boxes }] }, 1).items[0].boxes).toEqual([null]);
+    }
+  });
+
   it("rejects an answer without a list, but accepts an empty one", () => {
     expect(() => parseGroupIdentification({}, 1)).toThrow("unexpected response shape");
     expect(parseGroupIdentification({ items: [] }, 1)).toEqual({ items: [], notes: null });
@@ -134,7 +143,7 @@ describe("group inventory workflow", () => {
     const read = await api.get(`/api/capture-batches/${batchId}/group`).expect(200);
 
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ model: "gpt-6.1-terra", max_completion_tokens: 8000 });
+    expect(sent[0]).toMatchObject({ model: "gpt-6.1-terra", max_completion_tokens: 10000 });
     expect(sent[0].messages[0].content.map((part) => part.type)).toEqual(["image_url", "image_url", "image_url", "text"]);
     expect(first.body.proposal).toMatchObject({ model: "gpt-6.1-terra", promptVersion: GROUP_PROMPT_VERSION });
     expect(first.body.proposal.items[0].photoIds).toEqual([photoIds[1], photoIds[0], photoIds[2]]);
@@ -194,6 +203,22 @@ describe("group inventory workflow", () => {
     expect(await services.objectStorage.read(photos[0].objectPath)).toEqual(jpeg(1));
     expect(await services.objectStorage.read(photos[1].objectPath)).toEqual(jpeg(2));
     expect(await storage.getItem(savedBook.id)).toBeDefined();
+  });
+
+  it("saves the owner's chosen picture first and refuses one from another photo", async () => {
+    const { api, storage, capture } = await setup(() => ({ items: [{ ...answers.locatedObject.items[0], photos: [2, 1] }] }));
+    const { batchId, photoIds } = await capture(3);
+    const { proposal } = (await api.post(`/api/capture-batches/${batchId}/group-proposal`).expect(200)).body as { proposal: GroupProposal };
+    const save = (picture: object) => api.post(`/api/capture-batches/${batchId}/group-items`).send({ items: keep(proposal, { picture } as Partial<ConfirmedProposal>) });
+    const box = { left: 0.1, top: 0.2, width: 0.2, height: 0.8 };
+
+    await save({ photoId: photoIds[2], box }).expect(400);
+    await save({ photoId: photoIds[0], box: { ...box, left: 0.9 } }).expect(400);
+    expect(await storage.getItems()).toEqual([]);
+
+    const { body } = await save({ photoId: photoIds[0], box }).expect(201);
+    expect(body.items[0].imageUrls).toEqual([photoIds[0], photoIds[1]].map((id) => `/objects/photos/${id}.jpg`));
+    expect(body.items[0].identification.group).toMatchObject({ photoIds: [photoIds[0], photoIds[1]], picture: { photoId: photoIds[0], box } });
   });
 
   it("backs up the proposal, items, and shared photos in an archive that verifies", async () => {

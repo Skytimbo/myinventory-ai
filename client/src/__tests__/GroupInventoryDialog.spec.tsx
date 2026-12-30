@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { GroupInventoryDialog } from '@/components/GroupInventoryDialog';
-import { proposalConcerns } from '@/lib/groupInventory';
+import { defaultPicture, hasUnfinishedGroup, proposalConcerns } from '@/lib/groupInventory';
+import { centerBox, cropStyle, scaleBox } from '@/lib/photoBox';
 import { queryClient } from '@/lib/queryClient';
 
+const box = { left: 0.2, top: 0.2, width: 0.2, height: 0.4 };
 const proposalItem = (id: string, extra: Record<string, unknown> = {}) => ({
   id, name: `Thing ${id}`, description: 'Synthetic.', category: 'Tools', tags: [], confidence: 0.9, notes: null,
   alternatives: [], position: null, photoIds: ['photo-1'], partiallyVisible: false, components: [], possiblySameAs: [], ...extra,
@@ -16,7 +18,7 @@ const group = (extra: Record<string, unknown> = {}) => ({
   photos: [photo('photo-1'), photo('photo-2')],
   proposal: {
     items: [
-      proposalItem('p1', { name: 'Drill', components: ['charger', 'battery'] }),
+      proposalItem('p1', { name: 'Drill', components: ['charger', 'battery'], photoIds: ['photo-1', 'photo-2'], boxes: [box, null] }),
       proposalItem('p2', { name: 'Blue mug', possiblySameAs: ['p3'] }),
       proposalItem('p3', { name: 'Blue mug', possiblySameAs: ['p2'] }),
     ],
@@ -79,15 +81,19 @@ describe('GroupInventoryDialog', () => {
     fireEvent.click(screen.getByTestId('part-p1-charger'));
     fireEvent.change(screen.getByTestId('input-part-p1'), { target: { value: '12 bits' } });
     fireEvent.blur(screen.getByTestId('input-part-p1'));
+    expect(screen.getByText(/All 3 items are included/)).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('button-exclude-p3'));
-    fireEvent.click(screen.getByTestId('button-review-done'));
+    expect(screen.getByText(/2 of 3 items included/)).toBeInTheDocument();
     expect(calls.some((call) => call.key === SAVE)).toBe(false);
-    expect(screen.getByTestId('summary-group')).toHaveTextContent('Garage › Blue bin');
-    expect(screen.getByTestId('summary-group')).toHaveTextContent('1 left out');
+    expect(screen.getByTestId('button-group-save')).toHaveTextContent('Save 2 items');
 
     fireEvent.click(screen.getByTestId('button-group-save'));
     fireEvent.click(screen.getByTestId('button-group-save'));
-    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(await screen.findByTestId('text-group-saved')).toHaveTextContent('Saved to Garage › Blue bin');
+    expect(screen.getByText('2 items saved')).toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('button-group-done'));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
 
     const form = calls.find((call) => call.key.endsWith('/batches'))!.body as FormData;
     expect(form.getAll('photos')).toHaveLength(4);
@@ -95,8 +101,8 @@ describe('GroupInventoryDialog', () => {
     const saves = calls.filter((call) => call.key === SAVE);
     expect(saves).toHaveLength(1);
     expect(JSON.parse(String(saves[0].body)).items).toEqual([
-      { proposalId: 'p1', name: 'My drill', description: 'Synthetic.', category: 'Tools', contents: ['charger', '12 bits'] },
-      { proposalId: 'p2', name: 'Blue mug', description: 'Synthetic.', category: 'Tools', contents: [] },
+      { proposalId: 'p1', name: 'My drill', description: 'Synthetic.', category: 'Tools', contents: ['charger', '12 bits'], picture: { photoId: 'photo-1', box } },
+      { proposalId: 'p2', name: 'Blue mug', description: 'Synthetic.', category: 'Tools', contents: [], picture: { photoId: 'photo-1', box: null } },
     ]);
     expect(localStorage.getItem('groupInventoryBatch')).toBeNull();
   });
@@ -123,12 +129,62 @@ describe('GroupInventoryDialog', () => {
     expect(calls.some((call) => call.key === PROPOSE)).toBe(false);
   });
 
+  it('keeps a closed list so it can be resumed', async () => {
+    mockFetch({ ...upload, [PROPOSE]: json(group()) });
+    open();
+    pick([image('1.jpg')]);
+    fireEvent.click(screen.getByTestId('button-find-items'));
+    await screen.findByTestId('proposal-p1');
+    fireEvent.click(screen.getByText('Close'));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(hasUnfinishedGroup()).toBe(true);
+  });
+
+  it('lets the owner pick another photo, move the box, or use the whole photo', async () => {
+    localStorage.setItem('groupInventoryBatch', 'batch-1');
+    const calls = mockFetch({ 'GET /api/capture-batches/batch-1/group': json(group()), [SAVE]: json({ items: [{ id: 'a' }] }, 201) });
+    open();
+    fireEvent.click(await screen.findByTestId('button-picture-p1'));
+    fireEvent.click(screen.getByTestId('button-angle-p1-2'));
+    expect(screen.getByTestId('button-whole-p1')).toBeDisabled();
+    const frame = screen.getByTestId('button-point-p1');
+    frame.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 100 }) as DOMRect;
+    fireEvent.click(frame, { clientX: 100, clientY: 50 });
+    expect(screen.getByTestId('button-whole-p1')).toBeEnabled();
+    fireEvent.click(screen.getByTestId('button-picture-p2'));
+    fireEvent.click(screen.getByTestId('button-group-save'));
+    await screen.findByTestId('text-group-saved');
+    const { items } = JSON.parse(String(calls.find((call) => call.key === SAVE)!.body));
+    expect(items[0].picture).toEqual({ photoId: 'photo-2', box: { left: 0.35, top: 0.35, width: 0.3, height: 0.3 } });
+  });
+
   it('forgets a group that was already saved', async () => {
     localStorage.setItem('groupInventoryBatch', 'batch-1');
     mockFetch({ 'GET /api/capture-batches/batch-1/group': json(group({ savedItems: [{ id: 'a' }] })) });
     open();
     await waitFor(() => expect(localStorage.getItem('groupInventoryBatch')).toBeNull());
     expect(screen.getByTestId('button-group-camera')).toBeInTheDocument();
+  });
+});
+
+describe('item pictures', () => {
+  it('prefers the clearest photo with a box, and the whole photo for older proposals', () => {
+    expect(defaultPicture(proposalItem('p1', { photoIds: ['a', 'b'], boxes: [null, box] }))).toEqual({ photoId: 'b', box });
+    expect(defaultPicture(proposalItem('p1', { photoIds: ['a', 'b'] }))).toEqual({ photoId: 'a', box: null });
+  });
+
+  it('fills a square with the box and a margin, without leaving the photo', () => {
+    // 200x200 px box in a 1000x500 photo: a 232 px square
+    const style = cropStyle({ left: 0.4, top: 0.3, width: 0.2, height: 0.4 }, 1000, 500);
+    expect(parseFloat(String(style.width))).toBeCloseTo((1000 / 232) * 100);
+    expect(parseFloat(String(style.left))).toBeCloseTo((-384 / 232) * 100);
+    expect(parseFloat(String(style.top))).toBeCloseTo((-134 / 232) * 100);
+    expect(parseFloat(String(cropStyle({ left: 0, top: 0, width: 0.2, height: 0.4 }, 1000, 500).left))).toBeCloseTo(0);
+  });
+
+  it('keeps moved and resized boxes inside the photo', () => {
+    expect(centerBox(box, 1, 0)).toEqual({ left: 0.8, top: 0, width: 0.2, height: 0.4 });
+    expect(scaleBox({ left: 0, top: 0, width: 0.9, height: 0.9 }, 2)).toEqual({ left: 0, top: 0, width: 1, height: 1 });
   });
 });
 

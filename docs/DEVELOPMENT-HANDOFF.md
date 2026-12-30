@@ -82,6 +82,28 @@ At this checkpoint `myinventory_dev` holds a restored copy of synthetic data (11
 
 Branch `feat/gpt-6-luna` (in review) replaces GPT-4o, which OpenAI retires on 2027-01-14, with GPT-6.1 Terra for identification and GPT-6 Luna for valuation. Results: [AI-MODEL-COMPARISON.md](AI-MODEL-COMPARISON.md). Procedure awaiting review: [RELEASE-GPT-6.md](RELEASE-GPT-6.md).
 
+## Local feature: group inventory
+
+Branch `feat/group-inventory`, built on `feat/gpt-6-luna`. **Local only: not pushed, not released.** Photograph several things together, review one list with a cropped picture of each item, and save. Design and rules: [GROUP-INVENTORY.md](GROUP-INVENTORY.md). No migration beyond 0004.
+
+Live test on 2026-12-30, with the owner's Android phone, a temporary local database, and GPT-6.1 Terra:
+
+| Run | Result | Cost |
+|---|---|---|
+| Group 1 | Exploratory, not scored | $0.030 |
+| Group 2: six household objects, three angles | 6 of 6 found; none missing, invented, duplicated, or merged; all photo links correct. It also listed a real seventh object at the edge of one photo, which the owner removed. | $0.017 |
+| Group 2 again, with crops | Exactly the six objects; 18 of 18 crops usable (six objects in three photos). Some include part of a neighboring object. | $0.018 |
+| **Total** | 3 calls, the approved limit | **$0.065** of a $0.25 cap |
+
+Phone usability feedback from the owner:
+
+- **First version:** the way to save was not clear, and every entry showed the same group photo. The review screen was changed to include everything by default, with one Save button, a clear saved message, a way to resume a closed list, and a crop for each item.
+- **After the changes:** the owner reviewed and saved the six items on the phone and is very happy with the cropped-item review.
+
+Limits of this evidence: one easy, well-spaced group. Crowded scenes and look-alike objects have not been scored with real photos. One brand that was partly legible was not named. Calls took 36 to 58 seconds.
+
+The photos, raw model output, and test databases stay on the owner's Mac, excluded from Git. More paid calls, a push, a release, and the features marked "not built" each need the owner's approval.
+
 ## Outstanding verification
 
 1. **Real-browser usability.** Not yet done by a person: batch capture with real phone photos (HEIC/large JPEGs, 25+ files), the Unsorted tray, edit, confirm, and Use on a phone-width screen and on desktop. Check that labels and the confirm button read clearly and that nothing feels like a verification chore.

@@ -10,6 +10,7 @@ import { BarcodeModal } from "@/components/BarcodeModal";
 import { ExportModal } from "@/components/ExportModal";
 import { BatchCaptureDialog } from "@/components/BatchCaptureDialog";
 import { GroupInventoryDialog } from "@/components/GroupInventoryDialog";
+import { hasUnfinishedGroup } from "@/lib/groupInventory";
 import { PhotoTray } from "@/components/PhotoTray";
 import { Button } from "@/components/ui/button";
 import { Boxes, Upload, Download, Loader2, Camera, Package, Zap, LogOut, Archive, Images } from "lucide-react";
@@ -447,7 +448,7 @@ export default function Home() {
           data-testid="button-group-inventory"
         >
           <Boxes className="w-5 h-5 mr-2" />
-          Inventory a group of things
+          {!showGroupInventory && hasUnfinishedGroup() ? "Resume unfinished group" : "Inventory a group of things"}
         </Button>
 
         <PhotoTray />

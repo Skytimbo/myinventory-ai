@@ -13,7 +13,7 @@
 import type OpenAI from "openai";
 import { sanitizeAIText, tagModel } from "./aiErrors";
 import { buildVisionRequest, DEFAULT_MODEL_CONFIG, type AIModelConfig } from "./aiModels";
-import type { GroupProposalItem } from "../shared/schema";
+import type { GroupProposalItem, PhotoBox } from "../shared/schema";
 import {
   VALUATION_ASSUMPTIONS,
   VALUATION_SCOPES,
@@ -22,7 +22,7 @@ import {
 } from "../shared/valuationVocabulary";
 
 export const IDENTIFY_PROMPT_VERSION = "identify-v3";
-export const GROUP_PROMPT_VERSION = "identify-group-v1";
+export const GROUP_PROMPT_VERSION = "identify-group-v2";
 export const VALUATION_PROMPT_VERSION = "valuation-v4";
 
 /** Upper bound for a plausible household-inventory estimate (USD) */
@@ -37,7 +37,7 @@ export const MAX_AI_IMAGES = 4;
 /** Most objects proposed from one group of photos */
 export const MAX_GROUP_ITEMS = 40;
 /** A long list needs more room than one item */
-const GROUP_MAX_OUTPUT_TOKENS = 8_000;
+const GROUP_MAX_OUTPUT_TOKENS = 10_000;
 
 const CATEGORIES = [
   "Electronics",
@@ -308,6 +308,7 @@ export function parseGroupIdentification(
       alternatives,
       position: cleanText(entry.position, 120) || null,
       photoIndexes,
+      boxes: photoIndexes.map((photo) => parseBox((entry.boxes as Record<string, unknown> | null | undefined)?.[String(photo + 1)])),
       partiallyVisible: entry.partiallyVisible === true,
       components: Array.from(new Set(asList(entry.components).map((part) => cleanText(part, 80)).filter(Boolean))).slice(0, 15),
       possiblySameAs: Array.from(new Set(asList(entry.possiblySameAs).map((other) => idOf.get(String(other)))))
@@ -339,6 +340,17 @@ export function parseGroupIdentification(
     extra ? `${extra} more objects were left out. Photograph fewer things at a time.` : "",
   ];
   return { items, notes: notes.filter(Boolean).join(" ") || null };
+}
+
+/** Read [left, top, right, bottom] in thousandths of the photo; anything unusable is null */
+function parseBox(value: unknown): PhotoBox | null {
+  if (!Array.isArray(value) || value.length !== 4 || !value.every((edge) => typeof edge === "number" && Number.isFinite(edge))) {
+    return null;
+  }
+  const [left, top, right, bottom] = value.map((edge: number) => Math.min(1000, Math.max(0, edge)));
+  // Under half a percent of the photo is not a usable picture
+  if (right - left < 5 || bottom - top < 5) return null;
+  return { left: left / 1000, top: top / 1000, width: (right - left) / 1000, height: (bottom - top) / 1000 };
 }
 
 function asList(value: unknown): unknown[] {
@@ -656,6 +668,7 @@ Return JSON with exactly these fields:
       "tags": ["2-5 lowercase searchable tags of visible facts"],
       "position": "Where it is, relative to other objects (e.g. 'left of the lamp in photo 1')",
       "photos": [numbers of every photo that shows it, clearest first],
+      "boxes": {"1": [left, top, right, bottom]} with one entry for each photo in "photos",
       "components": ["parts or accessories that belong with this item and are visible, e.g. 'charger'; empty if none"],
       "partiallyVisible": true if it is cut off or hidden in every photo that shows it,
       "possiblySameAs": [ids of other items here that might be this same physical object; empty if sure],
@@ -674,6 +687,11 @@ Counting rules:
 - List a tool or appliance with its own charger, batteries, case, lid, or attachments as ONE item with components. Do not group unrelated objects because they are near each other or in the same container.
 - Leave out the room: floor, walls, shelves, tables, and hands or people. Include a box or bin only if it is itself one of the grouped possessions.
 - List at most ${MAX_GROUP_ITEMS} items. If there are more, say so in overallNotes.
+
+Box rules:
+- A box is the tightest rectangle around the visible part of that one item, including its components, in the upright photo.
+- Use whole numbers from 0 to 1000: left and right are thousandths of the photo's width, top and bottom are thousandths of its height, measured from the top left corner.
+- Give each photo its own box. Leave a photo out of "boxes" if you cannot place the item in it.
 
 Evidence rules:
 - Do not guess the contents of closed containers or parts you cannot see.
@@ -732,9 +750,9 @@ Rules:
 /** Synthetic answer: a kit, two similar mugs, and a partly visible object */
 const MOCK_GROUP_ANSWER = {
   items: [
-    { id: 1, name: "Cordless drill", description: "Yellow cordless drill.", category: "Tools", tags: ["drill"], position: "Center", photos: [1, 2], components: ["charger", "spare battery"], confidence: 0.95 },
-    { id: 2, name: "Blue mug", description: "Blue mug with a handle.", category: "Kitchen", tags: ["mug", "blue"], position: "Left of the drill", photos: [1, 2], confidence: 0.9 },
-    { id: 3, name: "Blue mug", description: "Blue mug with a chipped rim.", category: "Kitchen", tags: ["mug", "blue"], position: "Right of the drill", photos: [1], confidence: 0.9 },
+    { id: 1, name: "Cordless drill", description: "Yellow cordless drill.", category: "Tools", tags: ["drill"], position: "Center", photos: [1, 2], boxes: { "1": [400, 366, 625, 684], "2": [375, 366, 600, 684] }, components: ["charger", "spare battery"], confidence: 0.95 },
+    { id: 2, name: "Blue mug", description: "Blue mug with a handle.", category: "Kitchen", tags: ["mug", "blue"], position: "Left of the drill", photos: [1, 2], boxes: { "1": [137, 466, 276, 684], "2": [725, 466, 863, 684] }, confidence: 0.9 },
+    { id: 3, name: "Blue mug", description: "Blue mug with a chipped rim.", category: "Kitchen", tags: ["mug", "blue"], position: "Right of the drill", photos: [1], boxes: { "1": [750, 466, 888, 684] }, confidence: 0.9 },
     { id: 4, name: "Partly visible cord", description: "Black cord at the edge.", category: "Other", tags: ["cord"], position: "Bottom edge", photos: [1], partiallyVisible: true, confidence: 0.3, uncertaintyNotes: "Only one end is visible." },
   ],
   overallNotes: null,

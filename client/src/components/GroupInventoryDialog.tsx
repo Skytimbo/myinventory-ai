@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Camera, Check, Images, Loader2, Undo2, X } from "lucide-react";
-import type { BatchContext, GroupProposal, GroupProposalItem, InventoryItem, Photo } from "@shared/schema";
+import type { BatchContext, GroupProposal, GroupProposalItem, InventoryItem, Photo, PhotoBox, PhotoCrop } from "@shared/schema";
+import { CroppedPhoto } from "@/components/CroppedPhoto";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -9,14 +10,17 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import { describeContext, invalidateCaptureQueries } from "@/lib/captureQueries";
-import { proposalConcerns } from "@/lib/groupInventory";
+import { defaultPicture, proposalConcerns, proposedPicture, RESUME_KEY } from "@/lib/groupInventory";
+import { centerBox, scaleBox } from "@/lib/photoBox";
 import { apiErrorMessage, apiRequest } from "@/lib/queryClient";
 import { cn } from "@/lib/utils";
 
 const MAX_PHOTOS = 4;
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // the server's limit per photo
-/** Remembers an unfinished group, so a page reload resumes it */
-const RESUME_KEY = "groupInventoryBatch";
+/** Size of a new box when the owner points at an item the AI did not place */
+const NEW_BOX: PhotoBox = { left: 0, top: 0, width: 0.3, height: 0.3 };
+
+const count = (n: number) => `${n} item${n === 1 ? "" : "s"}`;
 
 interface GroupView {
   batchId: string;
@@ -33,9 +37,10 @@ interface Draft {
   description: string;
   category: string;
   contents: string[];
+  picture: PhotoCrop;
 }
 
-type Step = "photograph" | "review" | "confirm";
+type Step = "photograph" | "review" | "done";
 
 const toDraft = (item: GroupProposalItem): Draft => ({
   include: true,
@@ -44,6 +49,7 @@ const toDraft = (item: GroupProposalItem): Draft => ({
   category: item.category,
   // AI-observed parts start unconfirmed
   contents: [],
+  picture: defaultPicture(item),
 });
 
 interface GroupInventoryDialogProps {
@@ -51,7 +57,7 @@ interface GroupInventoryDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-/** Inventory several things from up to four photos: photograph, review, confirm */
+/** Inventory several things from up to four photos: photograph, review, save */
 export function GroupInventoryDialog({ open, onOpenChange }: GroupInventoryDialogProps) {
   const { toast } = useToast();
   const [step, setStep] = useState<Step>("photograph");
@@ -60,6 +66,7 @@ export function GroupInventoryDialog({ open, onOpenChange }: GroupInventoryDialo
   const [group, setGroup] = useState<GroupView | null>(null);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const [savedCount, setSavedCount] = useState(0);
 
   const reset = () => {
     localStorage.removeItem(RESUME_KEY);
@@ -68,6 +75,13 @@ export function GroupInventoryDialog({ open, onOpenChange }: GroupInventoryDialo
     setPlace({ location: "", container: "" });
     setGroup(null);
     setDrafts({});
+  };
+
+  /** Closing keeps an unfinished list, which can be resumed */
+  const close = (next: boolean) => {
+    if (busy) return;
+    if (!next && step === "done") reset();
+    onOpenChange(next);
   };
 
   const showGroup = (view: GroupView) => {
@@ -151,15 +165,15 @@ export function GroupInventoryDialog({ open, onOpenChange }: GroupInventoryDialo
     try {
       const response = await apiRequest("POST", `/api/capture-batches/${group.batchId}/group-items`, {
         items: included.map((item) => {
-          const { name, description, category, contents } = drafts[item.id];
-          return { proposalId: item.id, name: name.trim(), description: description.trim(), category: category.trim(), contents };
+          const { name, description, category, contents, picture } = drafts[item.id];
+          return { proposalId: item.id, name: name.trim(), description: description.trim(), category: category.trim(), contents, picture };
         }),
       });
       const result: { items: InventoryItem[] } = await response.json();
       await invalidateCaptureQueries();
-      toast({ title: `${result.items.length} item${result.items.length === 1 ? "" : "s"} added`, description: placeText || undefined });
-      reset();
-      onOpenChange(false);
+      localStorage.removeItem(RESUME_KEY);
+      setSavedCount(result.items.length);
+      setStep("done");
     } catch (error) {
       fail("Could not save items", error);
       if (error instanceof Error && error.message.includes("ALREADY_CONFIRMED")) {
@@ -176,18 +190,18 @@ export function GroupInventoryDialog({ open, onOpenChange }: GroupInventoryDialo
     setDrafts((current) => ({ ...current, [id]: { ...current[id], ...change } }));
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
-      <DialogContent className="flex max-h-[95dvh] max-w-lg flex-col gap-3 p-4" data-testid="dialog-group-inventory">
+    <Dialog open={open} onOpenChange={close}>
+      <DialogContent className="top-2 flex max-h-[calc(100dvh-1rem)] max-w-lg translate-y-0 flex-col gap-3 p-4 sm:top-[50%] sm:translate-y-[-50%]" data-testid="dialog-group-inventory">
         <DialogHeader>
           <DialogTitle>
-            {step === "photograph" ? "Inventory a group" : step === "review" ? "Review the list" : "Save these items?"}
+            {step === "photograph" ? "Inventory a group" : step === "review" ? "Review the list" : `${count(savedCount)} saved`}
           </DialogTitle>
           <DialogDescription>
             {step === "photograph"
               ? `Take 1 to ${MAX_PHOTOS} photos of the same things from different angles.`
               : step === "review"
-                ? "AI suggestions. Correct names and leave out anything wrong. Nothing is saved yet."
-                : "Check the list, then confirm."}
+                ? `${included.length === items.length ? items.length === 1 ? "1 item is included" : `All ${count(items.length)} are included` : `${included.length} of ${count(items.length)} included`}. Remove any you don't want, then save.`
+                : "You can find them in your inventory."}
           </DialogDescription>
         </DialogHeader>
 
@@ -226,30 +240,15 @@ export function GroupInventoryDialog({ open, onOpenChange }: GroupInventoryDialo
             </>
           )}
 
-          {step === "confirm" && (
-            <div className="space-y-2" data-testid="summary-group">
-              {placeText && <p className="text-sm">Location: <strong>{placeText}</strong></p>}
-              <ol className="list-decimal space-y-1 pl-5">
-                {included.map((item) => (
-                  <li key={item.id}>
-                    {drafts[item.id].name.trim()}
-                    {item.position && included.some((other) => other !== item && drafts[other.id].name.trim() === drafts[item.id].name.trim()) && (
-                      <span className="block text-sm text-muted-foreground">{item.position}</span>
-                    )}
-                    {drafts[item.id].contents.length > 0 && (
-                      <span className="block text-sm text-muted-foreground">Contents: {drafts[item.id].contents.join(", ")}</span>
-                    )}
-                  </li>
-                ))}
-              </ol>
-              {included.length < items.length && (
-                <p className="text-sm text-muted-foreground">{items.length - included.length} left out</p>
-              )}
-            </div>
+          {step === "done" && (
+            <p className="flex items-center gap-2 py-6 text-lg" data-testid="text-group-saved">
+              <Check className="h-6 w-6 shrink-0 text-green-600" />
+              <span>{placeText ? <>Saved to <strong>{placeText}</strong>.</> : "Saved to your inventory."}</span>
+            </p>
           )}
         </div>
 
-        <div className="flex gap-2 border-t pt-3">
+        <div className="flex shrink-0 gap-2 border-t pt-3">
           {step === "photograph" && (
             <>
               {group && (
@@ -270,29 +269,19 @@ export function GroupInventoryDialog({ open, onOpenChange }: GroupInventoryDialo
           )}
           {step === "review" && (
             <>
-              <Button variant="outline" className="h-11" onClick={reset} data-testid="button-group-restart">
+              <Button variant="outline" className="h-11" onClick={reset} disabled={Boolean(busy)} data-testid="button-group-restart">
                 Start over
               </Button>
-              <Button
-                className="h-11 flex-1"
-                onClick={() => setStep("confirm")}
-                disabled={included.length === 0 || unnamed}
-                data-testid="button-review-done"
-              >
-                Continue with {included.length} item{included.length === 1 ? "" : "s"}
+              <Button className="h-11 flex-1" onClick={save} disabled={Boolean(busy) || included.length === 0 || unnamed} data-testid="button-group-save">
+                {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
+                {busy ?? `Save ${count(included.length)}`}
               </Button>
             </>
           )}
-          {step === "confirm" && (
-            <>
-              <Button variant="outline" className="h-11" onClick={() => setStep("review")} disabled={Boolean(busy)} data-testid="button-group-back">
-                Back
-              </Button>
-              <Button className="h-11 flex-1" onClick={save} disabled={Boolean(busy)} data-testid="button-group-save">
-                {busy ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Check className="mr-2 h-4 w-4" />}
-                {busy ?? `Confirm and save ${included.length}`}
-              </Button>
-            </>
+          {step === "done" && (
+            <Button className="h-11 flex-1" onClick={() => close(false)} data-testid="button-group-done">
+              Done
+            </Button>
           )}
         </div>
       </DialogContent>
@@ -390,15 +379,80 @@ function PhotographStep(props: {
   );
 }
 
-function PhotoStrip({ photos, label }: { photos: Photo[]; label?: (photo: Photo) => string }) {
+function PhotoStrip({ photos }: { photos: Photo[] }) {
   return (
     <div className="flex gap-2">
       {photos.map((photo, index) => (
-        <a key={photo.id} href={photo.objectPath} target="_blank" rel="noreferrer" className="w-16 text-center text-[11px] text-muted-foreground">
-          <img src={photo.objectPath} alt={label?.(photo) ?? `Photo ${index + 1}`} className="aspect-square w-full rounded-md border object-cover" />
-          {label?.(photo)}
+        <a key={photo.id} href={photo.objectPath} target="_blank" rel="noreferrer" className="w-16">
+          <img src={photo.objectPath} alt={`Photo ${index + 1}`} className="aspect-square w-full rounded-md border object-cover" />
         </a>
       ))}
+    </div>
+  );
+}
+
+/** Choose another photo, move or resize the crop, or use the whole photo */
+function PictureEditor(props: {
+  item: GroupProposalItem;
+  photos: Photo[];
+  picture: PhotoCrop;
+  onChange: (picture: PhotoCrop) => void;
+}) {
+  const { item, photos, picture, onChange } = props;
+  const { photoId, box } = picture;
+  const selected = photos.find((photo) => photo.id === photoId);
+  const supporting = photos.filter((photo) => item.photoIds.includes(photo.id));
+
+  const point = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const frame = event.currentTarget.getBoundingClientRect();
+    if (!frame.width || !frame.height) return;
+    onChange({
+      photoId,
+      box: centerBox(box ?? NEW_BOX, (event.clientX - frame.left) / frame.width, (event.clientY - frame.top) / frame.height),
+    });
+  };
+  const percent = (value: number) => `${value * 100}%`;
+
+  return (
+    <div className="space-y-2 rounded-md bg-muted/50 p-2 text-sm" data-testid={`picture-editor-${item.id}`}>
+      {supporting.length > 1 && (
+        <div className="flex gap-2">
+          {supporting.map((photo) => (
+            <button
+              key={photo.id}
+              type="button"
+              className={cn("h-16 w-16 overflow-hidden rounded-md border-2", photo.id === photoId ? "border-primary" : "border-transparent")}
+              aria-pressed={photo.id === photoId}
+              aria-label={`Use photo ${photos.indexOf(photo) + 1}`}
+              onClick={() => onChange(proposedPicture(item, photo.id))}
+              data-testid={`button-angle-${item.id}-${photos.indexOf(photo) + 1}`}
+            >
+              <CroppedPhoto src={photo.objectPath} box={proposedPicture(item, photo.id).box} alt="" />
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="text-muted-foreground">Tap the item in the photo to move the box.</p>
+      <button type="button" className="relative mx-auto block w-fit overflow-hidden rounded-md" onClick={point} aria-label="Move the box" data-testid={`button-point-${item.id}`}>
+        <img src={selected?.objectPath} alt="" className="max-h-72 max-w-full" />
+        {box && (
+          <span
+            className="pointer-events-none absolute border-2 border-yellow-400 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"
+            style={{ left: percent(box.left), top: percent(box.top), width: percent(box.width), height: percent(box.height) }}
+          />
+        )}
+      </button>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" disabled={!box} onClick={() => box && onChange({ photoId, box: scaleBox(box, 0.85) })} data-testid={`button-tighter-${item.id}`}>
+          Smaller box
+        </Button>
+        <Button variant="outline" size="sm" disabled={!box} onClick={() => box && onChange({ photoId, box: scaleBox(box, 1.18) })} data-testid={`button-wider-${item.id}`}>
+          Bigger box
+        </Button>
+        <Button variant="outline" size="sm" disabled={!box} onClick={() => onChange({ photoId, box: null })} data-testid={`button-whole-${item.id}`}>
+          Whole photo
+        </Button>
+      </div>
     </div>
   );
 }
@@ -412,6 +466,8 @@ function ProposalCard(props: {
 }) {
   const { item, all, photos, draft, onChange } = props;
   const [added, setAdded] = useState("");
+  const [editingPicture, setEditingPicture] = useState(false);
+  const pictured = photos.find((photo) => photo.id === draft.picture.photoId);
   const concerns = proposalConcerns(item, all);
   const number = all.indexOf(item) + 1;
 
@@ -438,18 +494,32 @@ function ProposalCard(props: {
   return (
     <div className={cn("space-y-2 rounded-md border p-3", concerns.length > 0 && "border-amber-400")} data-testid={`proposal-${item.id}`}>
       <div className="flex items-center gap-2">
-        <span className="text-sm text-muted-foreground">{number}.</span>
-        <Input
-          className="text-base font-medium"
-          aria-label={`Name of item ${number}`}
-          maxLength={120}
-          value={draft.name}
-          onChange={(event) => onChange({ name: event.target.value })}
-          data-testid={`input-name-${item.id}`}
-        />
-        <Button variant="ghost" className="shrink-0 px-2" onClick={() => onChange({ include: false })} data-testid={`button-exclude-${item.id}`}>
-          <X className="mr-1 h-4 w-4" /> Leave out
-        </Button>
+        <button
+          type="button"
+          className="h-20 w-20 shrink-0 overflow-hidden rounded-md border"
+          onClick={() => setEditingPicture(!editingPicture)}
+          aria-label={`Change picture of item ${number}`}
+          aria-expanded={editingPicture}
+          data-testid={`button-picture-${item.id}`}
+        >
+          <CroppedPhoto src={pictured?.objectPath} box={draft.picture.box} alt={draft.name} />
+        </button>
+        <div className="min-w-0 flex-1 space-y-1">
+          <Input
+            className="text-base font-medium"
+            aria-label={`Name of item ${number}`}
+            maxLength={120}
+            value={draft.name}
+            onChange={(event) => onChange({ name: event.target.value })}
+            data-testid={`input-name-${item.id}`}
+          />
+          <div className="flex items-center justify-between text-sm text-muted-foreground">
+            <span>Item {number}</span>
+            <Button variant="ghost" size="sm" className="px-2" onClick={() => onChange({ include: false })} data-testid={`button-exclude-${item.id}`}>
+              <X className="mr-1 h-4 w-4" /> Remove
+            </Button>
+          </div>
+        </div>
       </div>
       <p className="text-sm text-muted-foreground">
         AI saw: {item.description}
@@ -464,14 +534,13 @@ function ProposalCard(props: {
           ))}
         </ul>
       )}
-      <PhotoStrip
-        photos={item.photoIds.map((id) => photos.find((photo) => photo.id === id)).filter((photo): photo is Photo => Boolean(photo))}
-        label={(photo) => `Photo ${photos.indexOf(photo) + 1}`}
-      />
-      <details className="text-sm" open={item.components.length > 0}>
-        <summary className="cursor-pointer py-1">Contents and details</summary>
+      {editingPicture && <PictureEditor item={item} photos={photos} picture={draft.picture} onChange={(picture) => onChange({ picture })} />}
+      <details className="text-sm">
+        <summary className="cursor-pointer py-1">
+          Contents and details{item.components.length > 0 && ` (AI saw: ${item.components.join(", ")})`}
+        </summary>
         <div className="space-y-2 pt-1">
-          {item.components.length > 0 && <p className="text-muted-foreground">Tap each part you confirm is included.</p>}
+          {item.components.length > 0 && <p className="text-muted-foreground">Optional: tap each part you confirm is included.</p>}
           <div className="flex flex-wrap gap-2">
             {parts.map((part) => {
               const confirmed = draft.contents.includes(part);

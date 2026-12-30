@@ -19,6 +19,7 @@ import { getIdentificationStatus } from "@shared/valuation";
 import { ItemEditDialog } from "@/components/ItemEditDialog";
 import { apiRequest } from "@/lib/queryClient";
 import { invalidateCaptureQueries } from "@/lib/captureQueries";
+import { CroppedPhoto } from "@/components/CroppedPhoto";
 import { ValueSummary } from "@/components/ValueSummary";
 import JsBarcode from "jsbarcode";
 
@@ -57,7 +58,8 @@ export function ItemCard({
   const [confirming, setConfirming] = useState(false);
 
   // AI-provided details the user has not yet confirmed (one click confirms them as shown)
-  const unconfirmedAiFields = item.identification
+  // Items from a group were already reviewed when the list was saved.
+  const unconfirmedAiFields = item.identification && !item.identification.group
     ? (["name", "description", "category", "tags"] as const).filter((field) => !item.userAssertions?.[field])
     : [];
   const nameConfirmed = item.userAssertions?.name?.source === "user";
@@ -131,7 +133,8 @@ export function ItemCard({
 
         {/* Only render img when not in error state */}
         {!imageError && (
-          <img
+          <CroppedPhoto
+            box={item.identification?.group?.picture?.box}
             src={`${primaryImageUrl}?rev=${imageRevision}`}
             alt={item.name || 'Item image'}
             loading="lazy"
@@ -152,11 +155,22 @@ export function ItemCard({
               setImageLoading(false);
             }}
             className={cn(
-              'w-full h-full object-cover',
               imageLoading && 'opacity-50'
             )}
             data-testid={`img-item-${item.id}`}
           />
+        )}
+
+        {fromGroup && !imageError && (
+          <a
+            href={primaryImageUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="absolute bottom-2 left-2 rounded-md bg-black/70 px-2 py-1 text-xs font-medium text-white"
+            data-testid={`link-group-photo-${item.id}`}
+          >
+            See group photo
+          </a>
         )}
 
         {/* Multi-image count badge (PRD 0004) */}

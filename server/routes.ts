@@ -16,6 +16,7 @@ import { timingSafeEqual } from "crypto";
 import type { AppServices } from "./services";
 import multer from "multer";
 import { z } from "zod";
+import { photoCropSchema } from "../shared/schema";
 import { GroupInventoryError } from "./groupInventoryService";
 import { GroupPhotosError } from "./itemService";
 import { InvalidPhotoError, SessionNotFoundError } from "./photoService";
@@ -101,6 +102,7 @@ const confirmGroupBody = z
             description: z.string().trim().max(1000),
             category: z.string().trim().min(1).max(60),
             contents: z.array(z.string().trim().min(1).max(80)).max(30),
+            picture: photoCropSchema.optional(),
           })
           .strict()
       )

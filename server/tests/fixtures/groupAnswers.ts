@@ -41,6 +41,13 @@ export const partiallyVisible = {
   ],
 };
 
+/** One good box; one unusable box; one photo the item could not be placed in */
+export const locatedObject = {
+  items: [
+    { ...base, id: 1, name: "Clock", photos: [2, 1, 3], boxes: { "1": [100, 200, 300, 1200], "2": [500, 500, 400, 600] } },
+  ],
+};
+
 /** Proposals that must not survive as given */
 export const unsupported = {
   items: [

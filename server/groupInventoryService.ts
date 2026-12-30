@@ -18,6 +18,7 @@ import type {
   InsertInventoryItemWithId,
   InventoryItem,
   Photo,
+  PhotoCrop,
   UserAssertions,
 } from "@shared/schema";
 import { confidenceToUncertainty, MAX_AI_IMAGES, type IAnalyzer } from "./analyzer";
@@ -58,6 +59,8 @@ export interface ConfirmedProposal {
   category: string;
   /** Parts the owner states belong with the item */
   contents: string[];
+  /** The owner's choice of picture; the clearest whole photo if absent */
+  picture?: PhotoCrop;
 }
 
 export class GroupInventoryService {
@@ -135,7 +138,7 @@ export class GroupInventoryService {
     const chosen = confirmed.map((entry) => ({ entry, observed: proposals.get(entry.proposalId) }));
     if (
       new Set(confirmed.map((entry) => entry.proposalId)).size !== confirmed.length ||
-      chosen.some(({ observed }) => !observed)
+      chosen.some(({ entry, observed }) => !observed || (entry.picture && !observed.photoIds.includes(entry.picture.photoId)))
     ) {
       throw new GroupInventoryError("UNKNOWN_PROPOSAL", "The list does not match these photos. Reload and review it again.");
     }
@@ -204,7 +207,11 @@ function toItem(input: {
   now: string;
 }): InsertInventoryItemWithId {
   const { batch, proposal, photos, entry, observed, index, confirmationId, now } = input;
-  const supporting = observed.photoIds.map((id) => photos.get(id)).filter((photo): photo is Photo => Boolean(photo));
+  // The item's picture leads, so every view that uses its first photo shows the right one
+  const photoIds = entry.picture
+    ? [entry.picture.photoId, ...observed.photoIds.filter((id) => id !== entry.picture!.photoId)]
+    : observed.photoIds;
+  const supporting = photoIds.map((id) => photos.get(id)).filter((photo): photo is Photo => Boolean(photo));
   const location = [batch.context.location, batch.context.container].filter(Boolean).join(" › ");
   const byOwner = { source: "user" as const, assertedAt: now };
 
@@ -248,7 +255,8 @@ function toItem(input: {
         batchId: batch.id,
         proposalId: observed.id,
         confirmationId,
-        photoIds: observed.photoIds,
+        photoIds,
+        ...(entry.picture ? { picture: entry.picture } : {}),
         observed: {
           name: observed.name,
           description: observed.description,

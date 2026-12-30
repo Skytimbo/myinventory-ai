@@ -20,6 +20,22 @@ export type AnalysisMetadata = z.infer<typeof analysisMetadataSchema>;
 export const confidenceLevelSchema = z.enum(["low", "medium", "high"]);
 export type ConfidenceLevel = z.infer<typeof confidenceLevelSchema>;
 
+/** Where an object is in an upright photo, as fractions of its width and height */
+export const photoBoxSchema = z
+  .object({
+    left: z.number().min(0).max(1),
+    top: z.number().min(0).max(1),
+    width: z.number().positive().max(1),
+    height: z.number().positive().max(1),
+  })
+  .strict()
+  .refine((box) => box.left + box.width <= 1.001 && box.top + box.height <= 1.001, "Box is outside the photo");
+export type PhotoBox = z.infer<typeof photoBoxSchema>;
+
+/** Which photo pictures an item, and which part of it; a null box is the whole photo */
+export const photoCropSchema = z.object({ photoId: z.string().max(64), box: photoBoxSchema.nullable() }).strict();
+export type PhotoCrop = z.infer<typeof photoCropSchema>;
+
 /** Result of the Identify action (migration 0003). Never contains monetary values. */
 export const identificationSchema = z
   .object({
@@ -47,8 +63,10 @@ export const identificationSchema = z
         proposalId: z.string(),
         /** Fingerprint of the confirmed list; repeating the same save is harmless */
         confirmationId: z.string(),
-        /** Supporting photos, clearest first */
+        /** Supporting photos: the item's own picture first, then clearest first */
         photoIds: z.array(z.string()),
+        /** The part of the first photo that shows this item; absent on older items */
+        picture: photoCropSchema.optional(),
         /** What the AI proposed, before any correction */
         observed: z.object({
           name: z.string(),
@@ -184,6 +202,8 @@ export interface GroupProposalItem {
   position: string | null;
   /** Photos that show it, clearest first */
   photoIds: string[];
+  /** Where it is in each of photoIds, or null; absent on older proposals */
+  boxes?: Array<PhotoBox | null>;
   partiallyVisible: boolean;
   /** Associated parts seen with it, e.g. a charger with a drill */
   components: string[];
