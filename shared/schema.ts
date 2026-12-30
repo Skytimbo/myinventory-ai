@@ -219,11 +219,19 @@ export interface GroupProposal {
   analyzedAt: string;
 }
 
+/** Marks a batch the owner saved as one collection: a place and what is in it */
+export interface CollectionRecord {
+  description?: string;
+  /** Every photo, in the order the owner arranged them */
+  photoIds: string[];
+  savedAt: string;
+}
+
 /**
- * The batch's JSON column: the owner's context, plus the AI's proposal under
- * its own key. The proposal is an observation and is never shown as context.
+ * The batch's JSON column: the owner's context, plus the AI's proposal and the
+ * collection record under their own keys. Neither is ever shown as context.
  */
-export type StoredBatchContext = BatchContext & { groupProposal?: GroupProposal };
+export type StoredBatchContext = BatchContext & { groupProposal?: GroupProposal; collection?: CollectionRecord };
 
 export const PHOTO_SOURCES = ["batch_upload", "item_upload", "legacy_registration"] as const;
 export type PhotoSource = (typeof PHOTO_SOURCES)[number];
@@ -269,6 +277,20 @@ export type CaptureSession = typeof captureSessions.$inferSelect;
 export type CaptureBatch = typeof captureBatches.$inferSelect;
 export type Photo = typeof photos.$inferSelect;
 export type InsertPhoto = typeof photos.$inferInsert;
+
+/** A saved collection as returned by /api/collections; its id is its batch id */
+export interface Collection {
+  id: string;
+  location: string;
+  container: string | null;
+  description: string | null;
+  savedAt: string;
+  photos: Photo[];
+  /** Items linked to any of its photos */
+  items: Array<{ id: string; name: string }>;
+  /** none: never identified; proposed: a list awaits review; saved: items were created from it */
+  identification: "none" | "proposed" | "saved";
+}
 export type ItemPhoto = typeof itemPhotos.$inferSelect;
 
 export const insertInventoryItemSchema = createInsertSchema(inventoryItems, {

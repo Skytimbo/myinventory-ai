@@ -1,8 +1,37 @@
 import type { GroupProposalItem, PhotoCrop } from "@shared/schema";
 
-/** Remembers an unfinished group, so closing the list or the page loses nothing */
-export const RESUME_KEY = "groupInventoryBatch";
-export const hasUnfinishedGroup = () => Boolean(localStorage.getItem(RESUME_KEY));
+/** Unfinished groups, oldest first, so closing the list or the page loses nothing */
+const RESUME_KEY = "groupInventoryBatch";
+const unfinishedGroups = () => (localStorage.getItem(RESUME_KEY) ?? "").split(",").filter(Boolean);
+const draftsKey = (batchId: string) => `groupDrafts:${batchId}`;
+
+/** The most recent unfinished group */
+export const unfinishedGroup = () => unfinishedGroups().at(-1) ?? null;
+
+export function rememberGroup(batchId: string): void {
+  localStorage.setItem(RESUME_KEY, [...unfinishedGroups().filter((id) => id !== batchId), batchId].join(","));
+}
+
+/** Once saved or abandoned; also drops corrections in progress */
+export function forgetGroup(batchId: string): void {
+  const rest = unfinishedGroups().filter((id) => id !== batchId);
+  if (rest.length) localStorage.setItem(RESUME_KEY, rest.join(","));
+  else localStorage.removeItem(RESUME_KEY);
+  localStorage.removeItem(draftsKey(batchId));
+}
+
+/** The owner's corrections in progress survive closing the list */
+export function storeDrafts(batchId: string, drafts: Record<string, unknown>): void {
+  localStorage.setItem(draftsKey(batchId), JSON.stringify(drafts));
+}
+
+export function storedDrafts(batchId: string): Record<string, object> {
+  try {
+    return JSON.parse(localStorage.getItem(draftsKey(batchId)) ?? "{}") ?? {};
+  } catch {
+    return {};
+  }
+}
 
 /** The AI's crop of an item in one photo, or that whole photo */
 export function proposedPicture(item: GroupProposalItem, photoId: string): PhotoCrop {

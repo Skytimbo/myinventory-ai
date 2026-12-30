@@ -54,6 +54,14 @@ const batchUpload = multer({
   limits: { fileSize: 10485760, files: MAX_BATCH_PHOTOS },
 });
 
+/** A collection is one place seen from a few angles */
+const MAX_COLLECTION_PHOTOS = 4;
+const createCollectionBody = z.object({
+  location: z.string().trim().min(1, "Enter a location").max(120),
+  container: z.string().trim().max(60).optional(),
+  description: z.string().trim().max(300).optional(),
+});
+
 const createSessionBody = z.object({
   title: z.string().max(120).optional(),
   notes: z.string().max(2000).nullable().optional(),
@@ -438,6 +446,37 @@ export async function registerRoutes(
         res.status(201).json(result);
       } catch (err) {
         if (err instanceof SessionNotFoundError) throw new ApiError(404, "NOT_FOUND", err.message);
+        if (err instanceof InvalidPhotoError) throw new ApiError(400, "INVALID_FILE_TYPE", err.message);
+        throw err;
+      }
+    })
+  );
+
+  // GET /api/collections - saved collections with their photos, newest first
+  app.get(
+    "/api/collections",
+    wrap(async (_req, res) => {
+      res.json(await photoService.listCollections());
+    })
+  );
+
+  // POST /api/collections - save 1 to 4 photos (field "photos") of one place. No AI, no items.
+  app.post(
+    "/api/collections",
+    batchUpload.array("photos", MAX_BATCH_PHOTOS),
+    wrap(async (req, res) => {
+      const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+      if (files.length < 1 || files.length > MAX_COLLECTION_PHOTOS) {
+        throw new ApiError(400, "PHOTO_COUNT", `Use 1 to ${MAX_COLLECTION_PHOTOS} photos.`);
+      }
+      const body = createCollectionBody.safeParse(req.body ?? {});
+      if (!body.success) {
+        throw new ApiError(400, "INVALID_COLLECTION", body.error.issues[0]?.message ?? "Invalid collection");
+      }
+      try {
+        const photos = files.map((file) => ({ buffer: file.buffer, originalFilename: file.originalname }));
+        res.status(201).json(await photoService.createCollection(photos, body.data));
+      } catch (err) {
         if (err instanceof InvalidPhotoError) throw new ApiError(400, "INVALID_FILE_TYPE", err.message);
         throw err;
       }

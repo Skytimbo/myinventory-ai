@@ -23,6 +23,7 @@ import type {
 } from "@shared/schema";
 import { confidenceToUncertainty, MAX_AI_IMAGES, type IAnalyzer } from "./analyzer";
 import type { IObjectStorage } from "./objectStorage";
+import { inOwnerOrder, ownerContext } from "./photoService";
 import type { IStorage } from "./storage";
 
 export type GroupErrorCode =
@@ -75,12 +76,11 @@ export class GroupInventoryService {
 
   async getGroup(batchId: string): Promise<GroupView> {
     const batch = await this.requireBatch(batchId);
-    const { groupProposal, ...context } = batch.context;
     return {
       batchId,
-      context,
-      photos: await this.storage.getBatchPhotos(batchId),
-      proposal: groupProposal ?? null,
+      context: ownerContext(batch),
+      photos: inOwnerOrder(batch, await this.storage.getBatchPhotos(batchId)),
+      proposal: batch.context.groupProposal ?? null,
       savedItems: await this.findSavedItems(batchId),
     };
   }
@@ -116,7 +116,9 @@ export class GroupInventoryService {
       promptVersion: result.promptVersion,
       analyzedAt: new Date().toISOString(),
     };
-    await this.storage.updateBatchContext(batchId, { ...group.context, groupProposal: proposal });
+    // Added to what is stored, which may include a collection record
+    const { context } = await this.requireBatch(batchId);
+    await this.storage.updateBatchContext(batchId, { ...context, groupProposal: proposal });
     return { ...group, proposal };
   }
 

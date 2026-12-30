@@ -72,6 +72,7 @@ test('inventories several things from two photos on a phone', async ({ page, req
 
   // Photograph
   await page.getByTestId('button-group-inventory').click();
+  await page.getByTestId('mode-items').click();
   await page.getByTestId('input-group-files').setInputFiles(
     photos.map((buffer, i) => ({ name: `angle-${i + 1}.jpg`, mimeType: 'image/jpeg', buffer }))
   );
@@ -98,9 +99,8 @@ test('inventories several things from two photos on a phone', async ({ page, req
 
   // An unfinished list survives closing and a reload
   await page.getByRole('button', { name: 'Close' }).click();
-  await expect(page.getByTestId('button-group-inventory')).toHaveText('Resume unfinished group');
   await page.reload();
-  await page.getByTestId('button-group-inventory').click();
+  await page.getByTestId('button-resume-group').click();
   await page.getByTestId('input-name-p1').fill('Workshop drill');
   await page.getByText('Contents and details').first().click();
   await page.getByTestId('part-p1-charger').click();
@@ -119,7 +119,7 @@ test('inventories several things from two photos on a phone', async ({ page, req
   await page.screenshot({ path: 'test-results/group-4-saved.png' });
   await page.getByTestId('button-group-done').click();
   await expect(dialog).toBeHidden();
-  await expect(page.getByTestId('button-group-inventory')).toHaveText('Inventory a group of things');
+  await expect(page.getByTestId('button-resume-group')).toHaveCount(0);
 
   const created = (await (await request.get('/api/items')).json()).filter(
     (item: { identification?: { group?: unknown } }) => item.identification?.group
@@ -142,5 +142,97 @@ test('inventories several things from two photos on a phone', async ({ page, req
   await expect(card.getByTestId(`group-evidence-${drill.id}`)).toContainText('AI saw with it: charger, spare battery');
   await card.screenshot({ path: 'test-results/group-5-card.png' });
 
+  for (const item of created) await request.delete(`/api/items/${item.id}`);
+});
+
+test('saves a four-photo collection, finds it, looks through it, and identifies items later', async ({ page, request }) => {
+  await page.goto('/');
+  const photos = [];
+  for (const mirrored of [false, true, false, true]) photos.push(await drawScene(page, mirrored));
+  const itemsBefore = (await (await request.get('/api/items')).json()).length;
+  const unsorted = async () => (await (await request.get('/api/photos?unassigned=true')).json()).length;
+  const unsortedBefore = await unsorted();
+  let aiRequests = 0;
+  let uploads = 0;
+  page.on('request', (sent) => {
+    if (sent.url().endsWith('/group-proposal')) aiRequests += 1;
+    if (sent.method() === 'POST' && /\/(collections|batches)$/.test(sent.url())) uploads += 1;
+  });
+
+  const save = async (files: Buffer[], fields: Record<string, string>) => {
+    await page.getByTestId('button-group-inventory').click();
+    await page.getByTestId('input-group-files').setInputFiles(files.map((buffer, i) => ({ name: `view-${i + 1}.jpg`, mimeType: 'image/jpeg', buffer })));
+    for (const [key, value] of Object.entries(fields)) await page.getByTestId(`input-group-${key}`).fill(value);
+    await expect(page.getByTestId('button-save-collection')).toBeInViewport({ ratio: 1 });
+    await page.screenshot({ path: 'test-results/collection-1-capture.png' });
+    await page.getByTestId('button-save-collection').click();
+    await expect(page.getByTestId('dialog-group-inventory')).toBeHidden();
+  };
+  await save(photos, { location: 'Lake Street / Living room / Bookcase / Shelf 1', description: 'Travel books', container: 'BIN-014' });
+  await save(photos.slice(0, 1), { location: 'Lake Street / Garage / Shelf 10', description: 'Paint' });
+
+  const cards = page.locator('[data-testid^="collection-"]').filter({ has: page.locator('img') });
+  await expect(cards).toHaveCount(2);
+  expect(aiRequests).toBe(0);
+  expect((await (await request.get('/api/items')).json()).length).toBe(itemsBefore);
+  expect(await unsorted()).toBe(unsortedBefore);
+  // The saved message clears by itself, and card photos line up
+  await expect(page.getByText('Collection saved', { exact: true })).toHaveCount(0, { timeout: 4000 });
+  const tops = await cards.locator('img').evaluateAll((images) => images.map((image) => Math.round(image.getBoundingClientRect().top)));
+  expect(tops[0]).toBe(tops[1]);
+  await page.getByTestId('section-collections').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: 'test-results/collection-2-list.png' });
+
+  // Find by location, container, and place
+  const search = page.getByTestId('input-search-collections');
+  for (const [query, count] of [['shelf 1', 1], ['bin14', 0], ['bin-014', 1], ['travel', 1], ['lake street', 2], ['attic', 0]] as const) {
+    await search.fill(query);
+    await expect(cards, query).toHaveCount(count);
+  }
+  await search.fill('');
+  await page.getByTestId('select-collection-place').selectOption('Lake Street / Living room');
+  await expect(cards).toHaveCount(1);
+
+  // Look through every view
+  await cards.first().click();
+  const position = page.getByTestId('text-gallery-position');
+  const gallery = page.getByTestId('collection-gallery');
+  await expect(position).toHaveText('1 of 4');
+  for (const n of [2, 3, 4]) {
+    await page.getByTestId('button-next-view').click();
+    await expect(position).toHaveText(`${n} of 4`);
+    await expect(page.getByAltText(`View ${n} of 4`)).toBeInViewport({ ratio: 0.9 });
+  }
+  await expect(page.getByTestId('button-next-view')).toBeHidden();
+  // A swipe is a sideways scroll that settles on one photo
+  await gallery.evaluate((el) => el.scrollBy({ left: -el.clientWidth * 0.8 }));
+  await expect(position).toHaveText('3 of 4');
+  await expect.poll(() => gallery.evaluate((el) => el.scrollLeft / el.clientWidth)).toBeCloseTo(2, 1);
+  await page.screenshot({ path: 'test-results/collection-3-gallery.png' });
+
+  // Identify later, from the same photos
+  const uploadsBefore = uploads;
+  await page.getByTestId('button-identify-collection').click();
+  await expect(page.getByTestId('proposal-p4')).toBeVisible();
+  await page.getByTestId('input-name-p1').fill('My drill');
+  await page.getByRole('button', { name: 'Close' }).click();
+  await expect(page.getByTestId('button-identify-collection')).toHaveText('Continue reviewing items');
+  await page.getByTestId('button-identify-collection').click();
+  await expect(page.getByTestId('input-name-p1')).toHaveValue('My drill');
+  await page.getByTestId('button-group-save').click();
+  await page.getByTestId('button-group-done').click();
+  await expect(page.getByTestId('collection-items')).toContainText('My drill');
+  await expect(page.getByTestId('button-identify-collection')).toHaveCount(0);
+  await page.screenshot({ path: 'test-results/collection-4-identified.png' });
+  expect(aiRequests).toBe(1);
+  expect(uploads).toBe(uploadsBefore);
+  await page.getByRole('button', { name: 'Close' }).click();
+  // The page is usable again after the dialogs close
+  await search.fill('garage');
+  await expect(page.getByTestId('dialog-collection')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+
+  const created = (await (await request.get('/api/items')).json()).filter((item: { identification?: { group?: unknown } }) => item.identification?.group);
+  expect(created).toHaveLength(4);
   for (const item of created) await request.delete(`/api/items/${item.id}`);
 });

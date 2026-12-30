@@ -1,6 +1,6 @@
 import { useState, useMemo, useCallback, useRef, useEffect } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { InventoryItem } from "@shared/schema";
+import type { Collection, InventoryItem } from "@shared/schema";
 import { formatUsd, getValuationView } from "@shared/valuation";
 import { CameraCapture } from "@/components/CameraCapture";
 import { Dashboard } from "@/components/Dashboard";
@@ -10,7 +10,9 @@ import { BarcodeModal } from "@/components/BarcodeModal";
 import { ExportModal } from "@/components/ExportModal";
 import { BatchCaptureDialog } from "@/components/BatchCaptureDialog";
 import { GroupInventoryDialog } from "@/components/GroupInventoryDialog";
-import { hasUnfinishedGroup } from "@/lib/groupInventory";
+import { Collections } from "@/components/Collections";
+import { COLLECTIONS_KEY, invalidateCaptureQueries } from "@/lib/captureQueries";
+import { unfinishedGroup } from "@/lib/groupInventory";
 import { PhotoTray } from "@/components/PhotoTray";
 import { Button } from "@/components/ui/button";
 import { Boxes, Upload, Download, Loader2, Camera, Package, Zap, LogOut, Archive, Images } from "lucide-react";
@@ -25,6 +27,7 @@ export default function Home() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [showBatchCapture, setShowBatchCapture] = useState(false);
   const [showGroupInventory, setShowGroupInventory] = useState(false);
+  const [resumedGroup, setResumedGroup] = useState<string | null>(null);
   const [isBackupDownloading, setIsBackupDownloading] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [quickCapture, setQuickCapture] = useState(() => {
@@ -63,6 +66,8 @@ export default function Home() {
   const { data: items = [], isLoading } = useQuery<InventoryItem[]>({
     queryKey: ["/api/items"],
   });
+  const { data: collections = [] } = useQuery<Collection[]>({ queryKey: COLLECTIONS_KEY });
+  const unfinished = unfinishedGroup();
 
   const createItemMutation = useMutation({
     mutationFn: async (data: FormData) => {
@@ -101,7 +106,7 @@ export default function Home() {
       return await apiRequest("DELETE", `/api/items/${id}`, undefined);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/items"] });
+      void invalidateCaptureQueries();
       toast({
         title: "Item Deleted",
         description: "Item has been removed from inventory.",
@@ -441,15 +446,20 @@ export default function Home() {
       <main className="container mx-auto px-4 py-8 space-y-8">
         <Dashboard items={items} />
 
-        <Button
-          variant="outline"
-          className="h-12 w-full sm:w-auto"
-          onClick={() => setShowGroupInventory(true)}
-          data-testid="button-group-inventory"
-        >
-          <Boxes className="w-5 h-5 mr-2" />
-          {!showGroupInventory && hasUnfinishedGroup() ? "Resume unfinished group" : "Inventory a group of things"}
-        </Button>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <Button className="h-12" onClick={() => setShowGroupInventory(true)} data-testid="button-group-inventory">
+            <Camera className="w-5 h-5 mr-2" />
+            Photograph a space
+          </Button>
+          {unfinished && !showGroupInventory && !resumedGroup && (
+            <Button variant="outline" className="h-12" onClick={() => setResumedGroup(unfinished)} data-testid="button-resume-group">
+              <Boxes className="w-5 h-5 mr-2" />
+              Resume unfinished group
+            </Button>
+          )}
+        </div>
+
+        <Collections />
 
         <PhotoTray />
 
@@ -466,7 +476,7 @@ export default function Home() {
                 <Button
                   variant="secondary"
                   onClick={handleDownloadBackup}
-                  disabled={items.length === 0 || isBackupDownloading}
+                  disabled={(items.length === 0 && collections.length === 0) || isBackupDownloading}
                   data-testid="button-download-backup"
                 >
                   {isBackupDownloading ? (
@@ -564,6 +574,9 @@ export default function Home() {
       />
 
       <GroupInventoryDialog open={showGroupInventory} onOpenChange={setShowGroupInventory} />
+      {resumedGroup && (
+        <GroupInventoryDialog key={resumedGroup} open batchId={resumedGroup} onOpenChange={(open) => !open && setResumedGroup(null)} />
+      )}
 
       <BatchCaptureDialog open={showBatchCapture} onOpenChange={setShowBatchCapture} />
 

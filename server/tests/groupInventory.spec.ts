@@ -13,7 +13,8 @@ import { GroupInventoryService, type ConfirmedProposal } from "../groupInventory
 import { registerRoutes } from "../routes";
 import { createTestServices, FakeObjectStorageService, type FakeDatabaseStorage } from "../services";
 import { DatabaseStorage } from "../storage";
-import type { GroupProposal, InventoryItem } from "@shared/schema";
+import { PhotoService } from "../photoService";
+import type { Collection, GroupProposal, InventoryItem } from "@shared/schema";
 import * as answers from "./fixtures/groupAnswers";
 
 const jpeg = (marker: number) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, marker]), Buffer.alloc(80, marker)]);
@@ -362,6 +363,149 @@ describe("group inventory workflow", () => {
       const links = (await storage.getEvidenceSnapshot()).itemPhotos.filter((link) => view.savedItems.some((item) => item.id === link.itemId));
       expect(links).toHaveLength(3);
       for (const item of view.savedItems) await storage.deleteItem(item.id);
+    } finally {
+      await storage.close();
+    }
+  });
+});
+
+describe("collections", () => {
+  const SHELF = "Lake Street / Living room / Bookcase / Shelf 1";
+  const post = (api: Awaited<ReturnType<typeof setup>>["api"], markers: number[], fields: Record<string, string>) => {
+    let upload = api.post("/api/collections");
+    for (const marker of markers) upload = upload.attach("photos", jpeg(marker), `view-${marker}.jpg`);
+    for (const [key, value] of Object.entries(fields)) upload = upload.field(key, value);
+    return upload;
+  };
+  const list = async (api: Awaited<ReturnType<typeof setup>>["api"]) => (await api.get("/api/collections").expect(200)).body as Collection[];
+
+  it("saves four photos as one record, in order and unchanged, without AI or items", async () => {
+    // Every photo gets the same timestamp, so only the recorded order can be right
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-30T12:00:00Z") });
+    try {
+      const { api, services, storage, sent } = await setup(() => answers.similarObjects);
+      const saved = (await post(api, [3, 1, 4, 2], { location: ` ${SHELF} `, container: "BIN-014", description: "Travel books" }).expect(201)).body as Collection;
+
+      // Rows can come back in any order when timestamps tie
+      const snapshot = await storage.getEvidenceSnapshot();
+      vi.spyOn(storage, "getEvidenceSnapshot").mockResolvedValue({ ...snapshot, photos: [...snapshot.photos].reverse() });
+      const [collection, ...others] = await list(api);
+
+      expect(others).toEqual([]);
+      expect(collection).toEqual(saved);
+      expect(collection).toMatchObject({ location: SHELF, container: "BIN-014", description: "Travel books", items: [], identification: "none" });
+      expect(collection.photos.map((photo) => photo.originalFilename)).toEqual(["view-3.jpg", "view-1.jpg", "view-4.jpg", "view-2.jpg"]);
+      for (const [index, marker] of [[0, 3], [1, 1], [2, 4], [3, 2]]) {
+        expect((await services.objectStorage.read(collection.photos[index].objectPath)).equals(jpeg(marker))).toBe(true);
+      }
+      expect(await storage.getItems()).toEqual([]);
+      expect(sent).toHaveLength(0);
+
+      // Filed, so not waiting to be sorted, but still available among all photos
+      expect((await api.get("/api/photos?unassigned=true")).body).toEqual([]);
+      const all = (await api.get("/api/photos")).body;
+      expect(all).toHaveLength(4);
+      expect(all[0].context).toEqual({ location: SHELF, container: "BIN-014" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("needs a location and 1 to 4 images, and stores nothing otherwise", async () => {
+    const { api, storage } = await setup(() => answers.similarObjects);
+    expect((await post(api, [1], {}).expect(400)).body.error).toBe("Required");
+    expect((await post(api, [1], { location: "  " }).expect(400)).body.error).toBe("Enter a location");
+    await post(api, [], { location: "Garage" }).expect(400);
+    await post(api, [1, 2, 3, 4, 5], { location: "Garage" }).expect(400);
+    await post(api, [1], { location: "Garage" }).attach("photos", Buffer.from("not an image"), "notes.txt").expect(400);
+    expect(await storage.getEvidenceSnapshot()).toEqual({ sessions: [], batches: [], photos: [], itemPhotos: [] });
+  });
+
+  it("does not become a collection when a photo could not be stored, and keeps what arrived", async () => {
+    const { api, storage } = await setup(() => answers.similarObjects);
+    const create = storage.createPhoto.bind(storage);
+    vi.spyOn(storage, "createPhoto").mockImplementationOnce(create).mockRejectedValueOnce(new Error("connection lost"));
+    await post(api, [1, 2], { location: "Garage" }).expect(500);
+    expect(await list(api)).toEqual([]);
+    expect((await api.get("/api/photos?unassigned=true")).body).toHaveLength(1);
+  });
+
+  it("identifies items later from the same photos and stays a collection", async () => {
+    const { api, storage, sent } = await setup(() => answers.similarObjects);
+    const { id, photos } = (await post(api, [1, 2, 3, 4], { location: "Garage", description: "Mugs" }).expect(201)).body as Collection;
+
+    const { proposal, context } = (await api.post(`/api/capture-batches/${id}/group-proposal`).expect(200)).body;
+    expect(context).toEqual({ location: "Garage" });
+    expect(sent).toHaveLength(1);
+    expect((await list(api))[0]).toMatchObject({ description: "Mugs", identification: "proposed", items: [] });
+
+    await api.post(`/api/capture-batches/${id}/group-items`).send({ items: keep(proposal, { name: "My mug" }) }).expect(201);
+    const [collection] = await list(api);
+    expect(collection).toMatchObject({ location: "Garage", description: "Mugs", identification: "saved" });
+    expect(collection.items.map((item) => item.name)).toEqual(["My mug", "My mug"]);
+    expect(collection.photos.map((photo) => photo.id)).toEqual(photos.map((photo) => photo.id));
+    expect((await storage.getEvidenceSnapshot()).photos).toHaveLength(4);
+
+    // Removing an item never removes the collection or its photos
+    await api.delete(`/api/items/${collection.items[0].id}`).expect(200);
+    expect((await list(api))[0].photos).toHaveLength(4);
+    expect((await list(api))[0].items).toHaveLength(1);
+  });
+
+  it("leaves ordinary groups and batches out of the list", async () => {
+    const { api, capture } = await setup(() => answers.similarObjects);
+    await capture(2, { location: "Garage" });
+    expect(await list(api)).toEqual([]);
+    expect((await api.get("/api/photos?unassigned=true")).body).toHaveLength(2);
+  });
+
+  it("backs up a collection that has no items, and the archive verifies", async () => {
+    const { api, services } = await setup(() => answers.similarObjects);
+    const saved = (await post(api, [2, 1, 4, 3], { location: SHELF, container: "BIN-014", description: "Books" }).expect(201)).body as Collection;
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "collection-backup-"));
+    try {
+      (services.objectStorage as FakeObjectStorageService).setLocalStorageDir(path.join(dir, "source"));
+      const { body } = await api.get("/api/backup").buffer(true).parse((res, done) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+        res.on("end", () => done(null, Buffer.concat(chunks)));
+      }).expect(200);
+      const archivePath = path.join(dir, "backup.tar.gz");
+      await fs.writeFile(archivePath, body);
+      const { items, evidence } = await verifyBackupArchive({ archivePath, restoreUploadsDir: path.join(dir, "restored") });
+      expect(items).toEqual([]);
+      expect(evidence.photos).toHaveLength(4);
+      expect(evidence.captureBatches[0].context).toEqual({
+        location: SHELF,
+        container: "BIN-014",
+        collection: { description: "Books", photoIds: saved.photos.map((photo) => photo.id), savedAt: saved.savedAt },
+      });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  const databaseUrl = process.env.CI ? undefined : process.env.DATABASE_URL_TEST;
+  it.skipIf(!databaseUrl)("saves, lists, and identifies a collection in PostgreSQL", async () => {
+    const previous = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = databaseUrl;
+    const storage = await DatabaseStorage.create().finally(() => {
+      if (previous === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = previous;
+    });
+    try {
+      const objects = new FakeObjectStorageService();
+      const photos = new PhotoService(storage, objects);
+      const groups = new GroupInventoryService(storage, objects, fakeAI(() => answers.similarObjects).analyzer);
+      const saved = await photos.createCollection([3, 1, 2].map((n) => ({ buffer: jpeg(n), originalFilename: `${n}.jpg` })), { location: SHELF, description: "Books" });
+      const find = async () => (await photos.listCollections()).find((collection) => collection.id === saved.id);
+      expect(await find()).toEqual(saved);
+
+      const { proposal } = await groups.propose(saved.id);
+      const { items } = await groups.confirm(saved.id, keep(proposal!));
+      expect(await find()).toMatchObject({ photos: saved.photos, description: "Books", identification: "saved" });
+      expect((await find())!.items).toHaveLength(2);
+      for (const item of items) await storage.deleteItem(item.id);
     } finally {
       await storage.close();
     }
