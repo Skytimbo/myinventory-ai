@@ -3,11 +3,13 @@
  * kept beside the originals under previews/, left out of backups, and safe to
  * delete. Originals are only ever read.
  */
-import sharp from "sharp";
 import type { IObjectStorage } from "./objectStorage";
 
 /** Shorter side in pixels: sharp enough for a card that fills a phone screen */
 const SMALL = 600;
+
+/** Loaded on first use: if its native library can't load on a server, only previews are lost, not the app */
+const loadSharp = async () => (await import("sharp")).default;
 
 /** A write cut short, e.g. by a full disk, must not be served forever */
 const isWholeWebp = (file: Buffer) => file.length > 12 && file.readUInt32LE(4) + 8 === file.length;
@@ -15,7 +17,12 @@ const isWholeWebp = (file: Buffer) => file.length > 12 && file.readUInt32LE(4) +
 export class PreviewService {
   private running = new Map<string, Promise<Buffer | null>>();
 
-  constructor(private objectStorage: IObjectStorage) {}
+  private warned = false;
+
+  constructor(
+    private objectStorage: IObjectStorage,
+    private getSharp: typeof loadSharp = loadSharp
+  ) {}
 
   /** A small WebP of a stored photo, or null if one can't be made */
   small(objectPath: string): Promise<Buffer | null> {
@@ -32,6 +39,13 @@ export class PreviewService {
     const cachePath = `previews/${SMALL}/${objectPath.replace(/^\/objects\//, "")}.webp`;
     const cached = await this.objectStorage.read(`/objects/${cachePath}`).catch(() => null);
     if (cached && isWholeWebp(cached)) return cached;
+
+    const sharp = await this.getSharp().catch((error) => {
+      if (!this.warned) console.error("Previews are off; serving originals:", error instanceof Error ? error.message : "unknown error");
+      this.warned = true;
+      return null;
+    });
+    if (!sharp) return null;
 
     const original = await this.objectStorage.read(objectPath);
     let preview: Buffer;

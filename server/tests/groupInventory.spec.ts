@@ -5,6 +5,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import OpenAI from "openai";
 import request from "supertest";
 import sharp from "sharp";
+import { PreviewService } from "../previews";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { verifyBackupArchive } from "../../scripts/restore-verify-archive";
 import { DEFAULT_MODEL_CONFIG } from "../aiModels";
@@ -546,6 +547,32 @@ describe("collections", () => {
       expect(manifest.images.map((image) => image.objectPath).sort()).toEqual(photos.map((photo) => photo.objectPath).sort());
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serves originals if the image library or the disk fails, and never damages a photo", async () => {
+    const { services } = await setup(() => answers.similarObjects);
+    const objects = services.objectStorage;
+    const original = await sharp({ create: { width: 1200, height: 900, channels: 3, background: "#2f5fa8" } }).jpeg().toBuffer();
+    await objects.save("photos/a.jpg", original);
+    const quiet = [vi.spyOn(console, "error").mockImplementation(() => undefined), vi.spyOn(console, "warn").mockImplementation(() => undefined)];
+    try {
+      const broken = new PreviewService(objects, () => Promise.reject(new Error("wrong platform")));
+      expect(await broken.small("/objects/photos/a.jpg")).toBeNull();
+      expect(await broken.small("/objects/photos/a.jpg")).toBeNull();
+      expect(quiet[0]).toHaveBeenCalledTimes(1);
+
+      const save = vi.spyOn(objects, "save").mockRejectedValueOnce(new Error("ENOSPC"));
+      const previews = new PreviewService(objects);
+      const unsaved = await previews.small("/objects/photos/a.jpg");
+      expect((await sharp(unsaved!).metadata()).format).toBe("webp");
+      save.mockRestore();
+      // A copy cut short by a full disk is replaced
+      await objects.save("previews/600/photos/a.jpg.webp", unsaved!.subarray(0, 100));
+      expect((await previews.small("/objects/photos/a.jpg"))!.equals(unsaved!)).toBe(true);
+      expect((await objects.read("/objects/photos/a.jpg")).equals(original)).toBe(true);
+    } finally {
+      quiet.forEach((spy) => spy.mockRestore());
     }
   });
 
