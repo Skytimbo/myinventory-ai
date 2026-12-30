@@ -16,7 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Search Debouncing**: Implemented 300ms debouncing on search input to reduce redundant queries and improve responsiveness
 
 ### Changed
-- **Group Inventory**: Propose, review, and confirm several items from up to four photos of the same group ([docs](docs/GROUP-INVENTORY.md))
+- **Collections**: Save up to four photos of a space with a location, then search, browse, edit, and optionally identify what is in it ([docs](docs/GROUP-INVENTORY.md))
+- **Group Inventory**: Review and save several items from the photos of a collection, each with its own cropped picture
+- **Add**: One button for a space or a single item. It uses the phone's own camera and replaces the webcam view, Upload Image, and the Quick switch
+- **Places**: Locations and container IDs suggest earlier entries
+- **Previews**: Lists load small copies of photos; originals are unchanged
 - **AI Models**: GPT-6.1 Terra (identification) and GPT-6 Luna (valuation) replace the retiring GPT-4o models; models are configurable, with an optional identification fallback that is off by default
 - **AI Errors**: Billing, model access, credential, and rate-limit failures now show a specific message and log one sanitized line
 - **API Error Handling**: Standardized backend error responses with consistent `{error, code}` format

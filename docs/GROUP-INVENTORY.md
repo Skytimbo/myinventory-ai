@@ -1,6 +1,6 @@
 # Group inventory and collections
 
-**Status: local testing only. Not released.** One **Add** button asks what is being photographed, then takes up to four views of it:
+**Status: awaiting release. See [RELEASE-GROUP-INVENTORY.md](RELEASE-GROUP-INVENTORY.md).** One **Add** button asks what is being photographed, then takes up to four views of it:
 
 - **A space or collection** (default): saved together with a location as one record. No AI, no items, and no values, unless the owner taps **Save and identify objects**, which saves the collection first and then starts the review described below.
 - **An individual item**: one inventory entry through the existing `POST /api/items` workflow, with single-item identification and valuation. AI runs on saving unless the owner unticks it; the choice is remembered.
@@ -28,7 +28,7 @@ A link in the same dialog leads to the older upload of many photos to sort later
 
 - Up to 10 MB per photo; JPEG, PNG, or WebP. A photo that can't be added is named with the reason. Nothing is shrunk or converted to fit.
 - Originals are stored and served byte for byte. `?size=small` on an `/objects/` path returns a WebP copy, 600 pixels on its shorter side, for lists and cards (`server/previews.ts`).
-- Small copies are made on first view, without location data, and kept under `previews/` in the uploads folder. They are not in backups and can be deleted at any time. A photo that can't be shrunk is served as it is.
+- Small copies are made on first view, without location data, and kept under `previews/` in the uploads folder. They are not in backups and can be deleted at any time. If a photo can't be shrunk, or the image library can't load on a server, the original is served.
 - The collection gallery, full-size links, item crops, and AI requests use originals.
 
 ## Identifying items

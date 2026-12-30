@@ -75,7 +75,7 @@ See [`.env.example`](.env.example) for the full list. Required:
 ```
 myinventory-ai/
 ├── client/src/           # React SPA (single page: home.tsx)
-│   ├── components/       # UI components (ItemCard, Dashboard, CameraCapture, etc.)
+│   ├── components/       # UI components (ItemCard, AddDialog, Collections, etc.)
 │   ├── hooks/            # Custom hooks
 │   └── lib/              # API client, upload helpers
 ├── server/               # Express API

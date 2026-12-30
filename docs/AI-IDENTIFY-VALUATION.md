@@ -4,7 +4,7 @@ MyInventory AI uses two independent AI actions. They replace the old combined an
 
 | Action | When it runs | Writes |
 |---|---|---|
-| **Identify** | On upload (unless Quick Capture is on), or when you click Identify / Re-identify | `name`, `description`, `category`, `tags`, `identification`, `analysis_metadata` |
+| **Identify** | When an individual item is added (unless "Identify it with AI when I save" is unticked), or when you click Identify / Re-identify | `name`, `description`, `category`, `tags`, `identification`, `analysis_metadata` |
 | **Estimate Value** | Only when you click Estimate Value / Re-estimate | `valuation` |
 
 Neither action writes `location`, and neither ever writes the legacy `estimated_value`, `value_confidence`, or `value_rationale` columns. If an AI call fails, the item is left exactly as it was.
