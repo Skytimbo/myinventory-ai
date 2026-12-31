@@ -25,8 +25,12 @@ Long-term direction (not started): multi-object photos, room captures, video, be
 
 | Ref | Commit | Meaning |
 |---|---|---|
-| `main`, `origin/main` | `d6a6207` | Production. Railway deploys every push to GitHub `main`. Frozen. |
-| `development` | this checkpoint | All unreleased work. Local only; never pushed. |
+| `origin/main` | `e6b5998` | Production since 2026-12-29. Railway deploys every push to GitHub `main`. |
+| `release/group-inventory` | based on `e6b5998` | Collections and group inventory, awaiting approval. Local only. |
+| `feat/group-inventory` | `c973f0a` | The interface the owner approved. Feature work is frozen. |
+| `development` | `faf131d` | Other unreleased work, including migration 0005. |
+
+The sections below describe the Milestone 1 checkpoint unless they are dated later.
 
 ## Status
 
@@ -78,9 +82,49 @@ At this checkpoint `myinventory_dev` holds a restored copy of synthetic data (11
 - **Why it was hard to see:** the app showed only a generic failure, and `GET /api/health/openai/live` still passed because it only lists models. Branch `feat/gpt-6-luna` (unreleased) shows and logs the specific cause.
 - **Still to do:** the credit can run out again. Consider auto-recharge or a low-balance alert in OpenAI billing.
 
-## Pending release: GPT-6 models
+## Pending release: collections and group inventory
 
-Branch `feat/gpt-6-luna` (in review) replaces GPT-4o, which OpenAI retires on 2027-01-14, with GPT-6.1 Terra for identification and GPT-6 Luna for valuation. Results: [AI-MODEL-COMPARISON.md](AI-MODEL-COMPARISON.md). Procedure awaiting review: [RELEASE-GPT-6.md](RELEASE-GPT-6.md).
+Procedure, Railway test results, backup steps, and rollback: [RELEASE-GROUP-INVENTORY.md](RELEASE-GROUP-INVENTORY.md). Push, pull request, merge, and deployment each need the owner's approval.
+
+## Released 2026-12-29: GPT-6 models
+
+Pull request 8, from branch `feat/gpt-6-luna`, replaced GPT-4o, which OpenAI retires on 2027-01-14, with GPT-6.1 Terra for identification and GPT-6 Luna for valuation. Results: [AI-MODEL-COMPARISON.md](AI-MODEL-COMPARISON.md). Procedure: [RELEASE-GPT-6.md](RELEASE-GPT-6.md).
+
+## Local feature: group inventory
+
+Branch `feat/group-inventory`, built on `feat/gpt-6-luna`. **Not pushed, not released.** Photograph several things together, review one list with a cropped picture of each item, and save. Design and rules: [GROUP-INVENTORY.md](GROUP-INVENTORY.md). No migration beyond 0004.
+
+Live test on 2026-12-30, with the owner's Android phone, a temporary local database, and GPT-6.1 Terra:
+
+| Run | Result | Cost |
+|---|---|---|
+| Group 1 | Exploratory, not scored | $0.030 |
+| Group 2: six household objects, three angles | 6 of 6 found; none missing, invented, duplicated, or merged; all photo links correct. It also listed a real seventh object at the edge of one photo, which the owner removed. | $0.017 |
+| Group 2 again, with crops | Exactly the six objects; 18 of 18 crops usable (six objects in three photos). Some include part of a neighboring object. | $0.018 |
+| **Total** | 3 calls, the approved limit | **$0.065** of a $0.25 cap |
+
+Phone usability feedback from the owner:
+
+- **First version:** the way to save was not clear, and every entry showed the same group photo. The review screen was changed to include everything by default, with one Save button, a clear saved message, a way to resume a closed list, and a crop for each item.
+- **After the changes:** the owner reviewed and saved the six items on the phone and is very happy with the cropped-item review.
+
+Limits of this evidence: one easy, well-spaced group. Crowded scenes and look-alike objects have not been scored with real photos. One brand that was partly legible was not named. Calls took 36 to 58 seconds.
+
+The photos, raw model output, and test databases stay on the owner's Mac, excluded from Git. More paid calls, a push, a release, and the features marked "not built" each need the owner's approval.
+
+## Local feature: collections
+
+Same branch, also not released. A space is saved as up to four photos with a location, without AI or individual items. Design and rules: [GROUP-INVENTORY.md](GROUP-INVENTORY.md). No migration beyond 0004.
+
+- `958f8c9`: collections with search, browsing by place, a swipeable gallery, and later identification. The owner tested it on an Android phone on 2026-12-30 and passed it for usability.
+- The commit after it, from the owner's feedback: one **Add** button with two choices, suggested locations and container IDs, editing a collection, and small previews for browsing. Checked with automated tests and fake AI. The owner completed the final phone check and approved the interface on 2026-12-30.
+
+For a release:
+
+- New dependency `sharp`, which makes previews. It installs a prebuilt binary for the server's platform. Tested with Railway's builder in a local Linux VM, not on Railway itself. If it can't load, originals are served.
+- Previews add files under `previews/` in the uploads volume, roughly 50 to 200 KB per photo viewed.
+- `react-webcam` was removed. **Add** now uses the phone's own camera at full resolution instead of a video frame. On a computer, **Take photo** opens a file picker.
+- The header's Quick switch and Upload Image button were replaced by the item choice in **Add**, which takes up to four views instead of ten. Existing items with more photos are unaffected.
 
 ## Outstanding verification
 

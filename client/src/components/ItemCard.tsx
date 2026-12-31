@@ -19,6 +19,8 @@ import { getIdentificationStatus } from "@shared/valuation";
 import { ItemEditDialog } from "@/components/ItemEditDialog";
 import { apiRequest } from "@/lib/queryClient";
 import { invalidateCaptureQueries } from "@/lib/captureQueries";
+import { CroppedPhoto } from "@/components/CroppedPhoto";
+import { smallPhoto } from "@/lib/photoBox";
 import { ValueSummary } from "@/components/ValueSummary";
 import JsBarcode from "jsbarcode";
 
@@ -57,7 +59,8 @@ export function ItemCard({
   const [confirming, setConfirming] = useState(false);
 
   // AI-provided details the user has not yet confirmed (one click confirms them as shown)
-  const unconfirmedAiFields = item.identification
+  // Items from a group were already reviewed when the list was saved.
+  const unconfirmedAiFields = item.identification && !item.identification.group
     ? (["name", "description", "category", "tags"] as const).filter((field) => !item.userAssertions?.[field])
     : [];
   const nameConfirmed = item.userAssertions?.name?.source === "user";
@@ -75,6 +78,8 @@ export function ItemCard({
   const isUnidentified = identificationStatus === "unidentified";
   const uncertainty = item.identification?.uncertainty;
   const aiBusy = Boolean(isIdentifying || isEstimating);
+  // Its photos show several things, which Identify and Estimate Value can't handle
+  const fromGroup = Boolean(item.identification?.group);
 
   const handleIdentifyClick = () => {
     // Re-identifying replaces name, description, category, and tags
@@ -91,6 +96,8 @@ export function ItemCard({
 
   // Multi-image support (PRD 0004) - use imageUrls[0] if available, fallback to imageUrl
   const primaryImageUrl = item.imageUrls?.[0] || item.imageUrl;
+  const box = item.identification?.group?.picture?.box;
+  const cardImageUrl = box ? primaryImageUrl : smallPhoto(primaryImageUrl);
   const imageCount = item.imageUrls?.length || 1;
   const hasMultipleImages = imageCount > 1;
 
@@ -129,8 +136,9 @@ export function ItemCard({
 
         {/* Only render img when not in error state */}
         {!imageError && (
-          <img
-            src={`${primaryImageUrl}?rev=${imageRevision}`}
+          <CroppedPhoto
+            box={box}
+            src={`${cardImageUrl}${cardImageUrl.includes("?") ? "&" : "?"}rev=${imageRevision}`}
             alt={item.name || 'Item image'}
             loading="lazy"
             onLoad={() => {
@@ -150,11 +158,22 @@ export function ItemCard({
               setImageLoading(false);
             }}
             className={cn(
-              'w-full h-full object-cover',
               imageLoading && 'opacity-50'
             )}
             data-testid={`img-item-${item.id}`}
           />
+        )}
+
+        {fromGroup && !imageError && (
+          <a
+            href={primaryImageUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="absolute bottom-2 left-2 rounded-md bg-black/70 px-2 py-1 text-xs font-medium text-white"
+            data-testid={`link-group-photo-${item.id}`}
+          >
+            See group photo
+          </a>
         )}
 
         {/* Multi-image count badge (PRD 0004) */}
@@ -308,7 +327,12 @@ export function ItemCard({
             Looks right — confirm
           </Button>
         )}
-        {onIdentify && (
+        {fromGroup && (
+          <p className="w-full text-xs text-muted-foreground" data-testid={`text-from-group-${item.id}`}>
+            From group photos. AI identification and valuation aren't available for these yet.
+          </p>
+        )}
+        {onIdentify && !fromGroup && (
           <Button
             variant={isUnidentified ? "default" : "outline"}
             size="sm"
@@ -325,7 +349,7 @@ export function ItemCard({
             {isUnidentified ? "Identify" : "Re-identify"}
           </Button>
         )}
-        {onEstimateValue && (
+        {onEstimateValue && !fromGroup && (
           <Button
             variant="outline"
             size="sm"

@@ -11,7 +11,8 @@
  */
 
 import { createHash, randomUUID } from "crypto";
-import type { BatchContext, CaptureBatch, CaptureSession, Photo, PhotoSource } from "@shared/schema";
+import type { BatchContext, CaptureBatch, CaptureSession, Collection, Photo, PhotoSource } from "@shared/schema";
+import { joinPlace, placeKey, splitPlace, type KnownPlaces } from "@shared/places";
 import { getMimeTypeFromBuffer } from "./fileValidation";
 import type { IObjectStorage } from "./objectStorage";
 import type { IStorage } from "./storage";
@@ -56,6 +57,13 @@ export class SessionNotFoundError extends Error {
   }
 }
 
+export class CollectionNotFoundError extends Error {
+  constructor() {
+    super("Collection not found");
+    this.name = "CollectionNotFoundError";
+  }
+}
+
 export class InvalidPhotoError extends Error {
   constructor(filename: string | null | undefined) {
     super(`${filename || "A file"} is not a supported image (JPEG, PNG, or WebP).`);
@@ -65,6 +73,31 @@ export class InvalidPhotoError extends Error {
 
 export function sha256(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
+}
+
+/** What the owner entered as context, without the records stored beside it */
+export function ownerContext(batch: CaptureBatch): BatchContext {
+  const { groupProposal: _proposal, collection: _collection, ...context } = batch.context;
+  return context;
+}
+
+/** A batch's photos in the owner's order; timestamps alone can tie */
+export function inOwnerOrder(batch: CaptureBatch, photos: Photo[]): Photo[] {
+  const order = batch.context.collection?.photoIds;
+  if (!order) return photos;
+  return [...photos].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+}
+
+function assertImages(files: IncomingPhoto[]): void {
+  for (const file of files) {
+    const mime = getMimeTypeFromBuffer(file.buffer);
+    if (!mime || !EXTENSIONS[mime]) throw new InvalidPhotoError(file.originalFilename);
+  }
+}
+
+/** Timestamps are ISO, or PostgreSQL's own format on rows it dated itself */
+function time(value: string): number {
+  return Date.parse(value) || Date.parse(value.replace(" ", "T").replace(/([+-]\d\d)$/, "$1:00")) || 0;
 }
 
 export class PhotoService {
@@ -180,10 +213,7 @@ export class PhotoService {
       throw new SessionNotFoundError();
     }
     // Validate before creating the batch, so a rejected upload leaves nothing behind
-    files.forEach((file) => {
-      const mime = getMimeTypeFromBuffer(file.buffer);
-      if (!mime || !EXTENSIONS[mime]) throw new InvalidPhotoError(file.originalFilename);
-    });
+    assertImages(files);
     const cleaned = Object.fromEntries(
       Object.entries(context)
         .map(([key, value]) => [key, typeof value === "string" ? value.trim().slice(0, 200) : ""])
@@ -194,9 +224,139 @@ export class PhotoService {
     return { batch, photos };
   }
 
+  /**
+   * Save photos of one place as a collection. No AI runs and no items are
+   * created. The batch becomes a collection only once every photo is stored;
+   * if that is interrupted, the photos that arrived stay in Unsorted photos.
+   */
+  async createCollection(
+    files: IncomingPhoto[],
+    input: { location: string; container?: string; description?: string }
+  ): Promise<Collection> {
+    assertImages(files);
+    const session = await this.createSession({ title: "Collection" });
+    const { batch, photos } = await this.addBatch(session.id, files, { location: input.location, container: input.container });
+    const savedAt = new Date().toISOString();
+    await this.storage.updateBatchContext(batch.id, {
+      ...batch.context,
+      collection: {
+        ...(input.description ? { description: input.description } : {}),
+        photoIds: photos.map((photo) => photo.id),
+        savedAt,
+      },
+    });
+    return {
+      id: batch.id,
+      location: input.location,
+      container: input.container || null,
+      description: input.description || null,
+      savedAt,
+      photos,
+      items: [],
+      identification: "none",
+    };
+  }
+
+  /** Saved collections, newest first */
+  async listCollections(): Promise<Collection[]> {
+    const [snapshot, items] = await Promise.all([this.storage.getEvidenceSnapshot(), this.storage.getItems()]);
+    return snapshot.batches
+      .flatMap((batch) => {
+        const record = batch.context.collection;
+        if (!record) return [];
+        const photos = inOwnerOrder(batch, snapshot.photos.filter((photo) => photo.batchId === batch.id));
+        const photoIds = new Set(photos.map((photo) => photo.id));
+        const linked = new Set(snapshot.itemPhotos.filter((link) => photoIds.has(link.photoId)).map((link) => link.itemId));
+        const saved = items.some((item) => item.identification?.group?.batchId === batch.id);
+        return {
+          id: batch.id,
+          location: batch.context.location ?? "",
+          container: batch.context.container ?? null,
+          description: record.description ?? null,
+          savedAt: record.savedAt,
+          photos,
+          items: items.filter((item) => linked.has(item.id)).map(({ id, name }) => ({ id, name })),
+          identification: saved ? ("saved" as const) : batch.context.groupProposal ? ("proposed" as const) : ("none" as const),
+        };
+      })
+      .sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  }
+
+  /**
+   * Correct a collection's place or description. Its photos, their order, and
+   * any AI list are untouched. Items made from it follow it to the new place,
+   * unless the owner gave them a location of their own.
+   */
+  async updateCollection(
+    id: string,
+    change: { location?: string; container?: string; description?: string }
+  ): Promise<Collection> {
+    const batch = await this.storage.getCaptureBatch(id);
+    const record = batch?.context.collection;
+    if (!batch || !record) throw new CollectionNotFoundError();
+    const now = new Date().toISOString();
+    const before = joinPlace(batch.context);
+    const place = {
+      location: change.location ?? batch.context.location,
+      container: (change.container ?? batch.context.container) || undefined,
+    };
+    await this.storage.updateBatchContext(id, {
+      ...batch.context,
+      ...place,
+      collection: { ...record, description: (change.description ?? record.description) || undefined, updatedAt: now },
+    });
+
+    const after = joinPlace(place);
+    if (after !== before) {
+      for (const item of await this.storage.getItems()) {
+        const follows =
+          item.identification?.group?.batchId === id &&
+          item.location === before &&
+          item.userAssertions?.location?.source === "batch_context";
+        if (!follows) continue;
+        await this.storage.updateItem(item.id, {
+          location: after,
+          userAssertions: { ...item.userAssertions, location: { source: "batch_context", assertedAt: now } },
+        });
+      }
+    }
+    return (await this.listCollections()).find((collection) => collection.id === id)!;
+  }
+
+  /** Places and containers already in use, most recent first, one spelling each */
+  async listPlaces(): Promise<KnownPlaces> {
+    const [snapshot, items] = await Promise.all([this.storage.getEvidenceSnapshot(), this.storage.getItems()]);
+    const used = [
+      ...snapshot.batches.map(({ context, createdAt }) => ({
+        location: context.location ?? "",
+        container: context.container ?? "",
+        at: time(context.collection?.updatedAt ?? context.collection?.savedAt ?? createdAt),
+      })),
+      ...items.map((item) => ({
+        ...splitPlace(item.location ?? ""),
+        at: time(item.userAssertions?.location?.assertedAt ?? item.createdAt),
+      })),
+    ].sort((a, b) => b.at - a.at);
+
+    const locations = new Map<string, string>();
+    const containers = new Map<string, { id: string; location: string | null }>();
+    for (const { location, container } of used) {
+      const key = placeKey(location);
+      if (key && !locations.has(key)) locations.set(key, location.trim());
+      const containerKey = placeKey(container);
+      if (!containerKey) continue;
+      const known = containers.get(containerKey);
+      if (!known) containers.set(containerKey, { id: container.trim(), location: location.trim() || null });
+      else if (!known.location) known.location = location.trim() || null;
+    }
+    return { locations: Array.from(locations.values()), containers: Array.from(containers.values()) };
+  }
+
   async listSessions(): Promise<SessionSummary[]> {
     const snapshot = await this.storage.getEvidenceSnapshot();
     const linked = new Set(snapshot.itemPhotos.map((link) => link.photoId));
+    // Photos in a collection are already filed
+    snapshot.batches.forEach((batch) => batch.context.collection?.photoIds.forEach((id) => linked.add(id)));
     return snapshot.sessions
       .map((session) => {
         const batchIds = new Set(snapshot.batches.filter((b) => b.sessionId === session.id).map((b) => b.id));
@@ -224,9 +384,11 @@ export class PhotoService {
         itemIds: snapshot.itemPhotos.filter((link) => link.photoId === photo.id).map((link) => link.itemId),
         sessionId: session?.id ?? null,
         sessionTitle: session?.title ?? null,
-        context: batch?.context ?? null,
+        context: batch ? ownerContext(batch) : null,
       };
     });
-    return filter.unassigned ? views.filter((view) => view.itemIds.length === 0) : views;
+    if (!filter.unassigned) return views;
+    // Photos in a collection are already filed
+    return views.filter((view) => view.itemIds.length === 0 && !(view.batchId && batches.get(view.batchId)?.context.collection));
   }
 }

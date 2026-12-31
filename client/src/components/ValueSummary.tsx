@@ -152,6 +152,21 @@ export function ValueSummary({ item }: ValueSummaryProps) {
             </dd>
           </div>
 
+          {identification?.group && (
+            <div data-testid={`group-evidence-${item.id}`}>
+              <dt className="font-semibold">From a group photo</dt>
+              <dd className="space-y-1 text-muted-foreground">
+                <p>AI saw: “{identification.group.observed.name}”. {identification.group.observed.description}</p>
+                {identification.group.observed.components.length > 0 && (
+                  <p>AI saw with it: {identification.group.observed.components.join(", ")}</p>
+                )}
+                <p>
+                  You confirmed: {[item.name, ...identification.group.confirmed.contents].join(", ")}
+                </p>
+              </dd>
+            </div>
+          )}
+
           {valuation && (
             <div>
               <dt className="font-semibold">Valuation</dt>

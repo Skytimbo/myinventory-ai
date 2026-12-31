@@ -20,6 +20,22 @@ export type AnalysisMetadata = z.infer<typeof analysisMetadataSchema>;
 export const confidenceLevelSchema = z.enum(["low", "medium", "high"]);
 export type ConfidenceLevel = z.infer<typeof confidenceLevelSchema>;
 
+/** Where an object is in an upright photo, as fractions of its width and height */
+export const photoBoxSchema = z
+  .object({
+    left: z.number().min(0).max(1),
+    top: z.number().min(0).max(1),
+    width: z.number().positive().max(1),
+    height: z.number().positive().max(1),
+  })
+  .strict()
+  .refine((box) => box.left + box.width <= 1.001 && box.top + box.height <= 1.001, "Box is outside the photo");
+export type PhotoBox = z.infer<typeof photoBoxSchema>;
+
+/** Which photo pictures an item, and which part of it; a null box is the whole photo */
+export const photoCropSchema = z.object({ photoId: z.string().max(64), box: photoBoxSchema.nullable() }).strict();
+export type PhotoCrop = z.infer<typeof photoCropSchema>;
+
 /** Result of the Identify action (migration 0003). Never contains monetary values. */
 export const identificationSchema = z
   .object({
@@ -39,6 +55,30 @@ export const identificationSchema = z
         tags: z.array(z.string()),
       })
       .partial()
+      .optional(),
+    // Only on items created by confirming a group-inventory list
+    group: z
+      .object({
+        batchId: z.string(),
+        proposalId: z.string(),
+        /** Fingerprint of the confirmed list; repeating the same save is harmless */
+        confirmationId: z.string(),
+        /** Supporting photos: the item's own picture first, then clearest first */
+        photoIds: z.array(z.string()),
+        /** The part of the first photo that shows this item; absent on older items */
+        picture: photoCropSchema.optional(),
+        /** What the AI proposed, before any correction */
+        observed: z.object({
+          name: z.string(),
+          description: z.string(),
+          category: z.string(),
+          position: z.string().nullable(),
+          components: z.array(z.string()),
+          partiallyVisible: z.boolean(),
+        }),
+        /** What the owner stated when confirming */
+        confirmed: z.object({ contents: z.array(z.string()), confirmedAt: z.string() }),
+      })
       .optional(),
   })
   .nullable();
@@ -148,6 +188,53 @@ export interface BatchContext {
   purpose?: string;
 }
 
+/** One distinct object the AI proposes from a group of photos. Nothing here is confirmed. */
+export interface GroupProposalItem {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  tags: string[];
+  confidence: number;
+  notes: string | null;
+  alternatives: string[];
+  /** Where it is in the photos, to tell similar objects apart */
+  position: string | null;
+  /** Photos that show it, clearest first */
+  photoIds: string[];
+  /** Where it is in each of photoIds, or null; absent on older proposals */
+  boxes?: Array<PhotoBox | null>;
+  partiallyVisible: boolean;
+  /** Associated parts seen with it, e.g. a charger with a drill */
+  components: string[];
+  /** Ids of other proposals that may be this same physical object */
+  possiblySameAs: string[];
+}
+
+export interface GroupProposal {
+  items: GroupProposalItem[];
+  notes: string | null;
+  model: string;
+  promptVersion: string;
+  analyzedAt: string;
+}
+
+/** Marks a batch the owner saved as one collection: a place and what is in it */
+export interface CollectionRecord {
+  description?: string;
+  /** Every photo, in the order the owner arranged them */
+  photoIds: string[];
+  savedAt: string;
+  /** Last change to the location, container, or description */
+  updatedAt?: string;
+}
+
+/**
+ * The batch's JSON column: the owner's context, plus the AI's proposal and the
+ * collection record under their own keys. Neither is ever shown as context.
+ */
+export type StoredBatchContext = BatchContext & { groupProposal?: GroupProposal; collection?: CollectionRecord };
+
 export const PHOTO_SOURCES = ["batch_upload", "item_upload", "legacy_registration"] as const;
 export type PhotoSource = (typeof PHOTO_SOURCES)[number];
 
@@ -161,7 +248,7 @@ export const captureSessions = pgTable("capture_sessions", {
 export const captureBatches = pgTable("capture_batches", {
   id: uuid("id").defaultRandom().primaryKey(),
   sessionId: uuid("session_id").notNull().references(() => captureSessions.id),
-  context: jsonb("context").$type<BatchContext>().notNull().default(sql`'{}'::jsonb`),
+  context: jsonb("context").$type<StoredBatchContext>().notNull().default(sql`'{}'::jsonb`),
   createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
 });
 
@@ -192,6 +279,20 @@ export type CaptureSession = typeof captureSessions.$inferSelect;
 export type CaptureBatch = typeof captureBatches.$inferSelect;
 export type Photo = typeof photos.$inferSelect;
 export type InsertPhoto = typeof photos.$inferInsert;
+
+/** A saved collection as returned by /api/collections; its id is its batch id */
+export interface Collection {
+  id: string;
+  location: string;
+  container: string | null;
+  description: string | null;
+  savedAt: string;
+  photos: Photo[];
+  /** Items linked to any of its photos */
+  items: Array<{ id: string; name: string }>;
+  /** none: never identified; proposed: a list awaits review; saved: items were created from it */
+  identification: "none" | "proposed" | "saved";
+}
 export type ItemPhoto = typeof itemPhotos.$inferSelect;
 
 export const insertInventoryItemSchema = createInsertSchema(inventoryItems, {
@@ -204,5 +305,7 @@ export const insertInventoryItemSchema = createInsertSchema(inventoryItems, {
   createdAt: true,
 });
 
+/** An item whose id is chosen by the server, so a repeated insert is rejected */
+export type InsertInventoryItemWithId = InsertInventoryItem & { id: string };
 export type InsertInventoryItem = z.infer<typeof insertInventoryItemSchema>;
 export type InventoryItem = typeof inventoryItems.$inferSelect;
